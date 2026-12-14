@@ -1,0 +1,111 @@
+import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { Key, Database, SlidersHorizontal, LogOut, Plug, Bot, History } from "lucide-react";
+import { getBot, getSimCfg, getSymbols, saveSimCfg } from "../api";
+import { useLive } from "../useLive";
+import Mt5Panel from "../components/bot/Mt5Panel";
+import BotConfig from "../components/bot/BotConfig";
+import HistoryList from "../components/HistoryList";
+import { useStore } from "../store";
+
+const Card = ({ icon: Icon, tone, title, children }) => (
+  <div className="bg-slate-800 rounded-xl p-4 border border-slate-700">
+    <div className="flex items-center gap-3 mb-3"><Icon size={20} className={tone} /><h2 className="font-semibold">{title}</h2></div>
+    {children}
+  </div>
+);
+const input = "w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-blue-500";
+
+export default function SettingsScreen() {
+  const nav = useNavigate();
+  const [sim, setSim] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [link, setLink] = useState(null);
+  const [symbols, setSymbols] = useState([]);
+
+  useEffect(() => {
+    getSimCfg().then(setSim).catch(() => {});
+    getSymbols().then(setSymbols).catch(() => {});
+  }, []);
+  const loadLink = () => getBot().then((b) => setLink(b.link)).catch(() => {});
+  useEffect(() => { loadLink(); }, []);
+  useLive(loadLink, 5000);
+
+  const saveSim = async () => {
+    try {
+      await saveSimCfg({
+        sim_rr: Number(sim.sim_rr), broker_offset_h: Number(sim.broker_offset_h), sim_fill_bars: Math.round(Number(sim.sim_fill_bars)),
+        struct_tf: Number(sim.struct_tf), struct_swing: Math.round(Number(sim.struct_swing)),
+        entry_retrace: Number(sim.entry_retrace), entry_wick: Number(sim.entry_wick), entry_buffer: Number(sim.entry_buffer),
+      });
+      setMsg("Saved. Applies to trades not yet closed.");
+    } catch (e) { setMsg(e.message); }
+  };
+  const logout = () => { useStore.getState().logout(); nav("/welcome", { replace: true }); };
+
+  return (
+    <div className="p-4 md:p-8 space-y-4">
+      <header>
+        <h1 className="text-2xl font-bold">Settings</h1>
+        <p className="text-sm text-slate-400">Configuration</p>
+      </header>
+
+      <div className="grid gap-3 md:grid-cols-2 md:items-start">
+        <Card icon={Plug} tone="text-red-400" title="MT5 account">
+          <Mt5Panel link={link} symbols={symbols} />
+          <p className="text-[11px] text-slate-500 mt-3">The EA links the account: it reports the login and sends the orders. No MT5 password is ever stored here.</p>
+        </Card>
+
+        <Card icon={Bot} tone="text-red-400" title="Bot">
+          <BotConfig />
+        </Card>
+
+        <Card icon={History} tone="text-sky-400" title="Signal history">
+          <HistoryList />
+        </Card>
+
+        <Card icon={Key} tone="text-blue-400" title="MT5 Sync API Key">
+          <p className="text-xs text-slate-400">The EA authenticates with the key set in <code>main.py</code> (API_KEY). Key generation isn't built yet.</p>
+        </Card>
+
+        <Card icon={SlidersHorizontal} tone="text-amber-400" title="Strategy & simulation">
+          {sim && (
+            <div className="space-y-3">
+              {[
+                ["sim_rr", "Take profit (R multiple of the stop distance)"],
+                ["entry_buffer", "Stop buffer beyond the rejection candle (x ATR14)"],
+                ["entry_retrace", "Min pullback of the last leg before an entry (0 to 1)"],
+                ["entry_wick", "Min rejection wick as a multiple of the candle body"],
+                ["sim_fill_bars", "Limit order expires after (M5 bars)"],
+                ["broker_offset_h", "Broker clock offset from UTC (hours)"],
+              ].map(([k, l]) => (
+                <label key={k} className="block text-xs text-slate-400">{l}
+                  <input type="number" step="0.1" value={sim[k]} onChange={(e) => setSim({ ...sim, [k]: e.target.value })} className={`${input} mt-1`} />
+                </label>
+              ))}
+              <label className="block text-xs text-slate-400">Market structure timeframe
+                <select value={sim.struct_tf} onChange={(e) => setSim({ ...sim, struct_tf: e.target.value })} className={`${input} mt-1`}>
+                  {[["5", "M5"], ["15", "M15"], ["30", "M30"], ["60", "H1"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+              <label className="block text-xs text-slate-400">Swing size (bars each side of a pivot, 1-10)
+                <input type="number" step="1" min="1" max="10" value={sim.struct_swing} onChange={(e) => setSim({ ...sim, struct_swing: e.target.value })} className={`${input} mt-1`} />
+              </label>
+              <button onClick={saveSim} className="w-full bg-slate-700 text-white py-2 rounded-lg text-sm">Save</button>
+              {msg && <p className="text-xs text-slate-400">{msg}</p>}
+            </div>
+          )}
+        </Card>
+
+        <div className="space-y-3">
+          <Card icon={Database} tone="text-emerald-400" title="Database">
+            <p className="text-xs text-emerald-400">Local SQLite (market_data.db)</p>
+          </Card>
+          <button onClick={logout} className="w-full flex items-center justify-center gap-2 bg-slate-800 border border-slate-700 text-rose-400 py-3 rounded-xl text-sm font-medium">
+            <LogOut size={16} /> Sign out
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

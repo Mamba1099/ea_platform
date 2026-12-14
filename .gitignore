@@ -1,0 +1,13 @@
+venv
+__pycache__/
+__init__.py
+seed_users.json
+
+# local data: login hashes, token secret, saved analyses and MT5 bars
+market_data.db
+*.db
+*.db-journal
+
+# compiled / backup EA files
+*.ex5
+*.bak

@@ -1,0 +1,284 @@
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { Link } from "react-router-dom";
+import { Play, Pause, RotateCcw, SkipForward, StepBack, StepForward, Lock, Loader2, Maximize2, Minimize2, ArrowDown, ArrowUp } from "lucide-react";
+import { getAnalyses, getSimCfg, simulate } from "../api";
+import { useStore } from "../store";
+import { useLive } from "../useLive";
+import { metrics, story, clock } from "../simMetrics";
+import Terminal from "../components/Terminal";
+import CandleChart from "../components/CandleChart";
+import StructureCard from "../components/StructureCard.jsx";
+import { EntryChips } from "../components/ContextChips";
+import SignalStrip from "../components/sim/SignalStrip";
+import TradeLadder from "../components/sim/TradeLadder";
+import Timeline from "../components/sim/Timeline";
+
+const TFS = [["M5", 5], ["M15", 15], ["M30", 30], ["H1", 60]];
+const SPEEDS = [[1200, "0.5x"], [600, "1x"], [200, "3x"], [60, "10x"]];
+const sgn = (v, d = 2) => `${v > 0 ? "+" : ""}${v.toFixed(d)}`;
+
+const Stat = ({ label, value, tone = "text-slate-100", sub }) => (
+  <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 min-w-0">
+    <p className="text-[11px] text-slate-500">{label}</p>
+    <p className={`text-lg font-bold leading-tight ${tone}`}>{value}</p>
+    {sub && <p className="text-[11px] text-slate-500">{sub}</p>}
+  </div>
+);
+
+export default function SimulateScreen() {
+  const simId = useStore((s) => s.simId);
+  const setSimId = useStore((s) => s.setSimId);
+  const [list, setList] = useState([]);
+  const [res, setRes] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [upto, setUpto] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(600);
+  const [tf, setTf] = useState(5);
+  const [fs, setFs] = useState(false);
+  const [showSt, setShowSt] = useState(true);
+  const [tab, setTab] = useState("timeline");
+  const [off, setOff] = useState(0);
+
+  const loadList = () => getAnalyses().then((a) => setList(a.filter((x) => x.signal))).catch((e) => setErr(e.message));
+  useEffect(() => { loadList(); getSimCfg().then((c) => setOff(Number(c.broker_offset_h) || 0)).catch(() => {}); }, []);
+  useLive(loadList, 15000); // new signals and closed trades show up without leaving the page
+
+  useEffect(() => {
+    if (!simId) return;
+    let alive = true;
+    setBusy(true); setErr(""); setRes(null); setPlaying(false);
+    simulate(simId)
+      .then((r) => { if (!alive) return; setRes(r); setUpto(r.bars?.some((b) => b.idx < 0) ? -1 : (r.bars?.[0]?.idx ?? 0)); setPlaying(r.status !== "waiting"); })
+      .catch((e) => alive && setErr(e.message))
+      .finally(() => alive && setBusy(false));
+    return () => { alive = false; };
+  }, [simId]);
+
+  const last = res?.bars?.length ? res.bars[res.bars.length - 1].idx : 0;
+  const first = res?.bars?.length ? res.bars[0].idx : 0;
+  const done = !!res && upto >= last;
+
+  useEffect(() => {
+    if (!playing) return;
+    if (upto >= last) { setPlaying(false); return; }
+    const t = setTimeout(() => setUpto((u) => u + 1), speed);
+    return () => clearTimeout(t);
+  }, [playing, upto, last, speed]);
+
+  // keyboard: space = play/pause, arrows = step, Esc = leave full screen
+  useEffect(() => {
+    const onKey = (e) => {
+      if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+      if (e.key === "Escape") setFs(false);
+      else if (!res?.bars?.length) return;
+      else if (e.key === " ") { e.preventDefault(); setPlaying((p) => !p); }
+      else if (e.key === "ArrowRight") { setPlaying(false); setUpto((u) => Math.min(last, u + 1)); }
+      else if (e.key === "ArrowLeft") { setPlaying(false); setUpto((u) => Math.max(first, u - 1)); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [res, first, last]);
+
+  const m = useMemo(() => metrics(res, upto), [res, upto]);
+  const events = useMemo(() => (res?.events ?? []).filter((e) => e.i <= upto), [res, upto]);
+  const lines = useMemo(() => events.map((e) => ({ t: clock(e.t).slice(6), msg: e.msg })), [events]);
+  const t0 = res?.events?.[0]?.t;
+  const trade = useMemo(() => res && {
+    direction: res.direction, level: res.level, entry: res.entry, sl: res.sl, tp: res.tp,
+    fillIdx: res.fill_idx, exitIdx: res.exit_idx, exitPrice: res.exit_price, r: res.r, status: res.status,
+  }, [res]);
+
+  const sell = res?.direction === "Reversal Down";
+  const win = res?.outcome === "Win";
+
+  // ---- hero: what the trade is, and what it is doing right now
+  let big = "Waiting", bigTone = "text-amber-300", label = "Order", sub = "";
+  if (res && m) {
+    if (done && res.status === "closed") { big = `${sgn(res.r, 1)}R`; bigTone = win ? "text-emerald-400" : "text-rose-400"; label = `Final · ${res.outcome}`; sub = `Held ${res.bars_held * 5} min`; }
+    else if (done && res.status === "no_fill") { big = "No fill"; bigTone = "text-slate-300"; label = "Final"; sub = "0R, not counted"; }
+    else if (m.filled) { big = `${sgn(m.r)}R`; bigTone = m.r >= 0 ? "text-emerald-400" : "text-rose-400"; label = done ? "Open at end of data" : "Live"; sub = `${m.minutes} min in trade`; }
+    else { big = "Waiting"; label = "Order"; sub = m.gap != null ? `Limit ${res.level} · ${m.gap.toFixed(2)} away` : `Limit ${res.level}`; }
+  }
+  const heroTone = done && res?.status === "closed" ? (win ? "border-emerald-600 bg-emerald-500/10" : "border-rose-600 bg-rose-500/10") : m?.filled ? "border-blue-600/60 bg-blue-500/5" : "border-slate-700 bg-slate-800";
+
+  const marks = res && last > first ? [res.fill_idx != null && ["Fill", res.fill_idx, "bg-blue-400"], res.exit_idx != null && res.status === "closed" && ["Exit", res.exit_idx, win ? "bg-emerald-400" : "bg-rose-400"], [ "Signal", 0, "bg-slate-400"]].filter(Boolean) : [];
+
+  const controls = res?.bars?.length > 0 && (
+    <div className="bg-slate-900 border-t border-slate-800 px-3 pt-3 pb-2.5 space-y-2">
+      <div className="flex items-center gap-2">
+        <button onClick={() => { setPlaying(false); setUpto((u) => Math.max(first, u - 1)); }} title="Step back (←)" className="p-2 text-slate-400 hover:text-white"><StepBack size={18} /></button>
+        <button onClick={() => (done ? (setUpto(first), setPlaying(true)) : setPlaying(!playing))} title="Play / pause (space)"
+          className="w-11 h-11 rounded-full bg-blue-600 hover:bg-blue-500 flex items-center justify-center flex-none shadow-lg shadow-blue-900/40">
+          {done ? <RotateCcw size={18} /> : playing ? <Pause size={18} /> : <Play size={18} className="ml-0.5" />}
+        </button>
+        <button onClick={() => { setPlaying(false); setUpto((u) => Math.min(last, u + 1)); }} title="Step forward (→)" className="p-2 text-slate-400 hover:text-white"><StepForward size={18} /></button>
+        <div className="flex-1 min-w-0 relative pt-1 pb-3">
+          <input type="range" min={first} max={last} value={upto} onChange={(e) => { setPlaying(false); setUpto(Number(e.target.value)); }} className="w-full block" />
+          <div className="absolute inset-x-0 bottom-0 h-2 pointer-events-none">
+            {marks.map(([name, idx, c]) => (
+              <span key={name} title={name} className={`absolute top-0 w-1.5 h-2 -ml-[3px] rounded-sm ${c}`} style={{ left: `${((idx - first) / (last - first)) * 100}%` }} />
+            ))}
+          </div>
+        </div>
+        <button onClick={() => { setPlaying(false); setUpto(last); }} title="Skip to end" className="p-2 text-slate-400 hover:text-white"><SkipForward size={18} /></button>
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] text-slate-500 truncate">{m?.cur ? `Candle ${clock(m.cur.time)} · O ${m.cur.open} H ${m.cur.high} L ${m.cur.low} C ${m.cur.close}` : "Before the signal"}</span>
+        <div className="flex rounded-lg border border-slate-700 overflow-hidden flex-none">
+          {SPEEDS.map(([v, l]) => (
+            <button key={v} onClick={() => setSpeed(v)} className={`px-2.5 py-1 text-xs ${speed === v ? "bg-slate-700 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+
+  const chartCard = res?.bars?.length > 0 && (
+    <div className={fs ? "fixed inset-0 z-[100] bg-slate-950 flex flex-col pb-safe" : "rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 flex flex-col"}>
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800">
+        <div className="flex items-center gap-1">
+          {TFS.map(([l, v]) => (
+            <button key={l} onClick={() => setTf(v)} className={`px-2.5 py-1 rounded text-xs font-semibold ${tf === v ? "bg-blue-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
+          ))}
+        </div>
+        {m?.filled
+          ? <span className={`text-xs font-bold px-2 py-1 rounded-md ${m.r >= 0 ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"}`}>{sell ? "SELL" : "BUY"} {sgn(m.r)}R</span>
+          : <span className="hidden sm:block text-xs text-slate-500 truncate">{res.symbol} · scroll to zoom, drag to move · broker time · {sell ? "SELL" : "BUY"} limit {res.level}</span>}
+        <div className="flex items-center gap-1">
+          {res.structure && (
+            <button onClick={() => setShowSt(!showSt)} title="Show market structure (swings, BOS, MSS)"
+              className={`px-2.5 py-1 rounded text-xs font-semibold ${showSt ? "bg-fuchsia-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>Structure</button>
+          )}
+          <button onClick={() => setFs(!fs)} title={fs ? "Exit full screen (Esc)" : "Full screen"} className="text-slate-300 p-1.5 rounded hover:bg-slate-800">
+            {fs ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+          </button>
+        </div>
+      </div>
+      <div className={fs ? "flex-1 min-h-0" : "h-[58dvh] min-h-[360px] md:h-[68dvh] md:min-h-[480px]"}>
+        <CandleChart bars={res.bars} upto={upto} tf={tf} trade={trade} structure={showSt ? res.structure : null} focus={{ idx: 0, key: `${simId}-${res.analysis_id}` }} trackHead />
+      </div>
+      {controls}
+      {fs && <Terminal lines={lines} className="h-28 !rounded-none !border-0 !border-t" />}
+    </div>
+  );
+
+  const TABS = [["timeline", "Timeline"], ["terminal", "Terminal"], ["setup", "Setup"]];
+
+  return (
+    <div className="p-4 md:p-8 space-y-4">
+      <header>
+        <h1 className="text-2xl font-bold">Simulate</h1>
+        <p className="text-sm text-slate-400">Replay a saved signal on real MT5 bars, from the order to the exit. Times are broker time, like the chart.</p>
+      </header>
+
+      <SignalStrip list={list} value={simId} onPick={setSimId} off={off} />
+
+      {!simId && (
+        <div className="text-center bg-slate-800 border border-slate-700 rounded-2xl p-8">
+          <p className="text-slate-300">{list.length ? "Pick a signal above to replay it." : "No signals saved yet."}</p>
+          {!list.length && <Link to="/app/analysis" className="inline-block mt-3 text-sm bg-blue-600 text-white rounded-lg px-4 py-2">Open Analysis to map entries</Link>}
+        </div>
+      )}
+      {busy && <p className="flex items-center gap-2 text-sm text-slate-300"><Loader2 className="animate-spin" size={16} /> Replaying bars…</p>}
+      {err && <p className="text-sm text-rose-400 bg-rose-500/10 rounded-lg p-3">{err}</p>}
+      {res?.status === "waiting" && <p className="text-sm text-amber-300 bg-amber-500/10 rounded-lg p-3">{res.reason}. Once the EA syncs candles after that time, reopen this tab.</p>}
+
+      {res?.bars?.length > 0 && m && (
+        <>
+          {/* trade banner */}
+          <div className={`rounded-2xl border p-3 md:p-4 ${heroTone}`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className={`inline-flex items-center gap-1 text-sm font-bold px-2 py-0.5 rounded-md ${sell ? "bg-rose-500/15 text-rose-400" : "bg-emerald-500/15 text-emerald-400"}`}>
+                    {sell ? <ArrowDown size={14} /> : <ArrowUp size={14} />}{sell ? "SELL" : "BUY"}
+                  </span>
+                  <span className="text-xs text-slate-400">#{simId} · {res.symbol}{t0 ? ` · signal ${clock(t0).slice(0, 11)}` : ""}</span>
+                  {res.locked && <span className="inline-flex items-center gap-1 text-[11px] text-slate-400"><Lock size={11} /> locked in record</span>}
+                </div>
+                <h2 className="text-base md:text-lg font-bold mt-1.5 leading-snug">{res.setup ?? (sell ? "Sell setup" : "Buy setup")}</h2>
+                <EntryChips ctx={res.context} />
+              </div>
+              <div className="text-right flex-none">
+                <p className="text-[11px] uppercase tracking-wide text-slate-500">{label}</p>
+                <p className={`text-3xl md:text-4xl font-bold leading-none mt-1 tabular-nums ${bigTone}`}>{big}</p>
+                <p className="text-xs text-slate-400 mt-1">{sub}</p>
+              </div>
+            </div>
+            <p className="text-[13px] md:text-sm text-slate-300 mt-3 border-t border-white/5 pt-2.5 md:pt-3">
+              {done ? story(res) : m.filled ? `${sell ? "Sell" : "Buy"} filled at ${res.entry}. Press play to watch it run, or drag the slider.` : `${sell ? "Sell" : "Buy"} limit placed at ${res.level}. Watching for price to come back to it.`}
+            </p>
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-3 lg:items-start">
+            <div className="min-w-0 lg:col-span-2 lg:col-start-1 lg:row-start-1">
+              {/* chart card: normal, or full-screen overlay (portal so no ancestor can clip it) */}
+              {fs ? createPortal(chartCard, document.body) : chartCard}
+            </div>
+
+            {/* live trade panel */}
+            <div className="min-w-0 space-y-3 lg:col-start-3 lg:row-start-1 lg:row-span-2">
+              <div className="rounded-2xl border border-slate-800 bg-slate-800/60 p-4">
+                <h3 className="text-sm font-semibold mb-3">{m.filled ? "Live trade" : "Order"}</h3>
+                {m.filled ? (
+                  <>
+                    <TradeLadder res={res} m={m} />
+                    <div className="grid grid-cols-2 gap-2 mt-4">
+                      <Stat label="Price now" value={m.price?.toFixed(2)} sub={`${sgn(m.sell ? res.entry - m.price : m.price - res.entry)} pts`} />
+                      <Stat label={done ? "Result" : "Floating"} value={`${sgn(m.r)}R`} tone={m.r >= 0 ? "text-emerald-400" : "text-rose-400"} />
+                      <Stat label="Best so far" value={`+${m.mfe.toFixed(2)}R`} tone="text-emerald-400" sub="max profit" />
+                      <Stat label="Worst so far" value={`-${m.mae.toFixed(2)}R`} tone={m.mae >= 0.75 ? "text-rose-400" : "text-amber-300"} sub="max drawdown" />
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-2 text-sm">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Stat label={`${sell ? "Sell" : "Buy"} limit`} value={res.level} />
+                      <Stat label="Price now" value={m.price?.toFixed(2) ?? "-"} sub={m.gap != null ? `${m.gap.toFixed(2)} pts away` : ""} />
+                    </div>
+                    <p className="text-xs text-slate-400">Waiting {m.waited} candle{m.waited === 1 ? "" : "s"} for price to return. {sell ? "Sells" : "Buys"} {sell ? "fill at the bid" : "pay the ask (bid + spread)"}.</p>
+                  </div>
+                )}
+              </div>
+
+              {m.filled && (
+                <div className="grid grid-cols-3 gap-2">
+                  <Stat label="Entry" value={res.entry} />
+                  <Stat label="Stop" value={res.sl} tone="text-rose-400" sub={`${m.risk.toFixed(2)} pts`} />
+                  <Stat label="Target" value={res.tp} tone="text-emerald-400" sub={`1 : ${(m.reward / m.risk).toFixed(1)}`} />
+                </div>
+              )}
+            </div>
+
+            {/* details */}
+            <div className="min-w-0 lg:col-span-2 lg:col-start-1 lg:row-start-2">
+              <div className="flex gap-1 mb-2 border-b border-slate-800">
+                {TABS.map(([k, l]) => (
+                  <button key={k} onClick={() => setTab(k)}
+                    className={`px-4 py-2 text-sm -mb-px border-b-2 ${tab === k ? "border-blue-500 text-white font-semibold" : "border-transparent text-slate-400 hover:text-slate-200"}`}>
+                    {l}{k === "timeline" && events.length ? <span className="ml-1.5 text-[11px] text-slate-500">{events.length}</span> : null}
+                  </button>
+                ))}
+              </div>
+              {tab === "timeline" && <Timeline events={events} t0={t0} className="h-64 lg:h-80" />}
+              {tab === "terminal" && <Terminal lines={lines} className="h-64 lg:h-80" />}
+              {tab === "setup" && (
+                <div className="space-y-3">
+                  {res.structure ? <StructureCard st={res.structure} /> : <p className="text-sm text-slate-500">This older signal has no structure snapshot.</p>}
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    The order is a limit at the close of the rejection candle and fills when the MT5 price returns to it. The stop sits beyond that candle and never moves.
+                    Buys pay the ask, so the spread is included. If stop and target are touched in the same candle, the stop counts first.
+                    Shortcuts: space plays or pauses, the arrow keys step one candle.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
