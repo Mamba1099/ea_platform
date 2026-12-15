@@ -46,16 +46,32 @@ app.add_middleware(
 )
 
 SECRET_KEY = config.secret("SECRET_KEY", 48, 32)
-API_KEY = config.secret(
-    "EA_API_KEY"
-)  # the MT5 EA sends this; set the same value in the EA's API_Key input
+# The MT5 EA sends this; set the same value in the EA's API_Key input. Any length of 32 or more is accepted.
+API_KEY = config.secret("EA_API_KEY", 24, 32)
+
+
+_EA_WARNED = [0.0]
 
 
 def ea_authorized(authorization: str | None) -> bool:
-    """Constant-time check of the EA's `Authorization: Bearer <key>` header."""
-    return hmac.compare_digest(
-        (authorization or "").encode(), f"Bearer {API_KEY}".encode()
-    )
+    """Constant-time check of the EA's `Authorization: Bearer <key>` header. A rejected key is explained in the
+    server console (length and where it first differs, never the characters), at most once every 30 seconds."""
+    got = authorization or ""
+    ok = hmac.compare_digest(got.encode(), f"Bearer {API_KEY}".encode())
+    if not ok and time.time() - _EA_WARNED[0] > 30:
+        _EA_WARNED[0] = time.time()
+        key = got[7:] if got.startswith("Bearer ") else ""
+        if not got:
+            why = "no Authorization header was sent"
+        elif not got.startswith("Bearer "):
+            why = "the header is not in the form 'Bearer <key>'"
+        elif len(key) != len(API_KEY):
+            why = f"the EA sent {len(key)} characters but EA_API_KEY in .env has {len(API_KEY)}"
+        else:
+            pos = next((i for i, (a, b) in enumerate(zip(key, API_KEY)) if a != b), 0)
+            why = f"same length ({len(key)}) but the characters differ, first at position {pos + 1}"
+        print(f"[auth] EA request rejected: {why}")
+    return ok
 
 
 DB_FILE = "market_data.db"
@@ -1577,3 +1593,107 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
     for m, lv in logs:
         blog(m, lv)
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- maintenance (clear junk and caches)
+# Never touched here: signals, trades, users, settings, bars. Those are the record.
+
+JUNK_STATUSES = ("dry", "skipped", "cancelled", "failed")  # bot orders that never became a trade
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def _backup_files() -> list[str]:
+    d = os.path.dirname(os.path.abspath(DB_FILE)) or "."
+    base = os.path.basename(DB_FILE)
+    return [os.path.join(d, f) for f in os.listdir(d) if f.startswith(base) and f.endswith(".bak")]
+
+
+def _pycache_dirs() -> list[str]:
+    out = []
+    for dp, dn, _ in os.walk(ROOT):
+        dn[:] = [x for x in dn if x not in ("venv", "node_modules", ".git")]
+        if os.path.basename(dp) == "__pycache__":
+            out.append(dp)
+    return out
+
+
+def _dir_bytes(path: str) -> int:
+    return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(path) for f in fs)
+
+
+@app.get("/api/maintenance", dependencies=[Depends(require_auth)])
+def maintenance_preview():
+    conn = sqlite3.connect(DB_FILE)
+    page = conn.execute("PRAGMA page_size").fetchone()[0]
+    free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    log_rows = conn.execute("SELECT COUNT(*) FROM bot_log").fetchone()[0]
+    q = ",".join("?" * len(JUNK_STATUSES))
+    junk = conn.execute(f"SELECT COUNT(*) FROM bot_orders WHERE status IN ({q})", JUNK_STATUSES).fetchone()[0]
+    conn.close()
+    now = time.time()
+    backups = [
+        {"name": os.path.basename(f), "bytes": os.path.getsize(f), "age_days": int((now - os.path.getmtime(f)) // 86400)}
+        for f in _backup_files()
+    ]
+    pyc = _pycache_dirs()
+    return {
+        "db_bytes": os.path.getsize(DB_FILE),
+        "reclaimable_bytes": free * page,
+        "caches": len(_CTX_CACHE) + len(_seen_bar) + len(_last_note),
+        "log_rows": log_rows,
+        "junk_orders": junk,
+        "backups": backups,
+        "pycache": {"dirs": len(pyc), "bytes": sum(_dir_bytes(d) for d in pyc)},
+    }
+
+
+class CleanReq(BaseModel):
+    caches: bool = False
+    log: bool = False
+    orders: bool = False
+    backups: bool = False
+    pycache: bool = False
+    vacuum: bool = False
+
+
+@app.post("/api/maintenance/clean", dependencies=[Depends(require_auth)])
+def maintenance_clean(c: CleanReq):
+    done: dict = {}
+    before = os.path.getsize(DB_FILE)
+    if c.caches:
+        done["caches"] = len(_CTX_CACHE) + len(_seen_bar) + len(_last_note)
+        _CTX_CACHE.clear(); _seen_bar.clear(); _last_note.clear()  # rebuilt on demand; login lockouts are kept
+    conn = sqlite3.connect(DB_FILE, timeout=10)
+    try:
+        if c.log:
+            done["log_rows"] = conn.execute("DELETE FROM bot_log").rowcount
+        if c.orders:  # never an order that is queued, sent, pending, open or being cancelled
+            q = ",".join("?" * len(JUNK_STATUSES))
+            done["orders"] = conn.execute(f"DELETE FROM bot_orders WHERE status IN ({q})", JUNK_STATUSES).rowcount
+        conn.commit()
+        if c.vacuum:
+            try:
+                conn.execute("VACUUM")
+                done["vacuum"] = "ok"
+            except sqlite3.OperationalError as e:
+                done["vacuum"] = f"skipped, database busy ({e}); try again in a moment"
+    finally:
+        conn.close()
+    if c.backups:
+        n = 0
+        for f in _backup_files():
+            try:
+                os.remove(f); n += 1
+            except OSError:
+                pass
+        done["backups"] = n
+    if c.pycache:
+        import shutil
+        n = 0
+        for d in _pycache_dirs():
+            shutil.rmtree(d, ignore_errors=True); n += 1
+        done["pycache"] = n
+    done["freed_bytes"] = max(0, before - os.path.getsize(DB_FILE))
+    if c.log:
+        blog("Maintenance: log cleared")
+    return done

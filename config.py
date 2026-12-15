@@ -1,6 +1,8 @@
 """Settings and secrets come from environment variables or a local `.env` file (git-ignored), never from code.
 
-Real environment variables win over `.env`. Missing secrets are generated once and appended to `.env`, so a fresh
+The `.env` file wins over environment variables of the same name. (VS Code copies `.env` into every terminal when it opens, so a
+terminal opened before you edited `.env` carries a stale copy; letting that win silently broke the EA key.) A disagreement is
+printed at start-up. Environment variables are still used for any name that `.env` does not set, e.g. on a server. Missing secrets are generated once and appended to `.env`, so a fresh
 checkout works without hand-writing keys. See `.env.example` for every option.
 """
 
@@ -26,8 +28,16 @@ def _read() -> dict[str, str]:
 _file = _read()
 
 
+_warned: set[str] = set()
+
+
 def get(key: str, default: str = "") -> str:
-    return os.environ.get(key) or _file.get(key, default)
+    f, e = _file.get(key), os.environ.get(key)
+    if f and e and f != e and key not in _warned:
+        _warned.add(key)
+        print(f"[config] WARNING: {key} in the environment differs from .env. Using .env. "
+              "(A terminal opened before .env changed keeps the old value.)")
+    return f or e or default
 
 
 def flag(key: str, default: bool = False) -> bool:

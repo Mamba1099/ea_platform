@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Key, Database, SlidersHorizontal, LogOut, Plug, Bot, History } from "lucide-react";
+import { Key, Database, SlidersHorizontal, LogOut, Plug, Bot, History, Eraser } from "lucide-react";
 import { getBot, getSimCfg, getSymbols, saveSimCfg } from "../api";
 import { useLive } from "../useLive";
 import Mt5Panel from "../components/bot/Mt5Panel";
 import BotConfig from "../components/bot/BotConfig";
 import HistoryList from "../components/HistoryList";
+import MaintenanceCard from "../components/MaintenanceCard";
 import { useStore } from "../store";
 
 const Card = ({ icon: Icon, tone, title, children }) => (
@@ -108,6 +109,9 @@ export default function SettingsScreen() {
         <div className="space-y-3">
           <Card icon={Database} tone="text-emerald-400" title="Database">
             <p className="text-xs text-emerald-400">Local SQLite (market_data.db)</p>
+          </Card>
+          <Card icon={Eraser} tone="text-amber-400" title="Clear junk and cache">
+            <MaintenanceCard />
           </Card>
           <button onClick={logout} className="w-full flex items-center justify-center gap-2 bg-slate-800 border border-slate-700 text-rose-400 py-3 rounded-xl text-sm font-medium">
             <LogOut size={16} /> Sign out

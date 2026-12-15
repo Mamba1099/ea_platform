@@ -50,6 +50,8 @@ export const getBotLog = (after = 0) => req(`/api/bot/log?after=${after}`);
 export const startBot = () => req("/api/bot/start", { method: "POST" });
 export const stopBot = () => req("/api/bot/stop", { method: "POST" });
 export const saveBotCfg = (c) => req("/api/bot/config", post(c));
+export const getMaintenance = () => req("/api/maintenance");
+export const runClean = (body) => req("/api/maintenance/clean", post(body));
 export const getAnalyses = () => req("/api/analyses");
 export const simulate = (id) => req(`/api/simulate/${id}`, { method: "POST" });
 

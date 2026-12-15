@@ -4,7 +4,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Your Trading Project"
 #property link      ""
-#property version   "1.08"
+#property version   "1.11"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -61,14 +61,28 @@ string CleanKey(string k)
    return k;
   }
 
+string LoadKeyFile()   // MQL5\Common\Files\goldsync_key.txt, written by write_ea_key.py
+  {
+   int h = FileOpen("goldsync_key.txt", FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   if(h == INVALID_HANDLE) return "";
+   string s = FileReadString(h);
+   FileClose(h);
+   return s;
+  }
+
 int OnInit()
   {
    Print("GoldSync EA started. Syncing to: ", Server_URL);
    g_key = CleanKey(API_Key);
-   Print("GoldSync: API key accepted by the EA, ", StringLen(g_key), " characters (the server expects 32).");
-   if(StringLen(g_key) < 24)
+   if(StringLen(g_key) == 0)   // nothing typed in the input: use the key file instead (no copy and paste needed)
      {
-      Alert("GoldSync: set the API_Key input to the EA_API_KEY value from the backend .env file.");
+      g_key = CleanKey(LoadKeyFile());
+      Print("GoldSync: API_Key input is empty, using goldsync_key.txt from the Common\\Files folder.");
+     }
+   Print("GoldSync: API key read by the EA, ", StringLen(g_key), " characters (must equal the length of EA_API_KEY in .env).");
+   if(StringLen(g_key) < 32)
+     {
+      Alert("GoldSync: no valid key. Leave API_Key empty and run write_ea_key.py, or paste EA_API_KEY (32+ characters) from .env.");
       return(INIT_PARAMETERS_INCORRECT);
      }
    
@@ -537,7 +551,7 @@ void Heartbeat()
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL ? "real" :
       ((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "demo" : "contest"));
 
-   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.08\",\"account\":" + acc
+   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.11\",\"account\":" + acc
                + ",\"orders_enabled\":" + (OrdersEnabled() ? "true" : "false")
                + ",\"algo\":" + (AlgoOn() ? "true" : "false")
                + ",\"positions\":[" + PositionsJson() + "],\"pendings\":[" + PendingsJson()
