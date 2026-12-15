@@ -12,13 +12,15 @@ export default function BotConfig() {
   useEffect(() => {
     getBot().then((b) => {
       setC(b.config);
-      setTps([0, 1, 2].map((i) => (b.config.tps[i] != null ? String(b.config.tps[i]) : "")));
+      setTps([0, 1, 2].map((i) => (b.config.tps[i] != null ? (b.config.tps[i] === 0 ? "run" : String(b.config.tps[i])) : "")));
     }).catch((e) => setMsg(e.message));
   }, []);
   if (!c) return <p className="text-xs text-slate-500">{msg || "Loading..."}</p>;
 
   const symbols = Object.keys(c.lots);
-  const levels = tps.map(Number).filter((n) => n > 0);
+  // "run" = a runner: no take-profit, only the stop (breakeven, then trailing) ends it; empty = no trade in that slot
+  const parse = (v) => { const t = String(v).trim().toLowerCase(); if (!t) return null; if (t.startsWith("r")) return 0; const n = Number(t); return n > 0 ? n : null; };
+  const levels = tps.map(parse).filter((n) => n !== null);
   const save = async (next = c) => {
     try {
       const b = await saveBotCfg({
@@ -65,11 +67,11 @@ export default function BotConfig() {
       </div>
 
       <div>
-        <p className="text-xs text-slate-400 mb-1.5">Take-profit for each trade of a signal (R multiple). Leave one empty for 2 trades. Maximum 3.</p>
+        <p className="text-xs text-slate-400 mb-1.5">Take-profit for each trade of a signal (R multiple), or <b>run</b> for a runner with no target that is closed only by its stop. Leave one empty for 2 trades. Maximum 3.</p>
         <div className="grid grid-cols-3 gap-2">
           {tps.map((v, i) => (
             <label key={i} className="text-[11px] text-slate-500">Trade {i + 1}
-              <input type="number" step="0.5" min="0" value={v} placeholder="off" onChange={(e) => setTps(tps.map((x, k) => (k === i ? e.target.value : x)))} className={`${input} mt-1`} />
+              <input type="text" inputMode="decimal" value={v} placeholder="off" onChange={(e) => setTps(tps.map((x, k) => (k === i ? e.target.value : x)))} className={`${input} mt-1`} />
             </label>
           ))}
         </div>

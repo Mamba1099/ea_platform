@@ -18,7 +18,7 @@ export default function TradeLadder({ res, m }) {
       <div className="flex justify-between text-[11px] mt-1">
         <span className="text-rose-400">SL {res.sl}</span>
         <span className="text-slate-400">Entry {res.entry}</span>
-        <span className="text-emerald-400">TP {res.tp}</span>
+        <span className="text-emerald-400">{res.tp != null ? `TP ${res.tp}` : "runner"}</span>
       </div>
     </div>
   );

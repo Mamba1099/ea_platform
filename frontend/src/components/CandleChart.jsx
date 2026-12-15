@@ -295,8 +295,8 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
             const x0 = x(fillK), x1 = x(exitK >= 0 ? exitK : lastK + 1);
             return (
               <>
-                <rect x={x0} width={Math.max(0, x1 - x0)} y={Math.min(y(trade.entry), y(trade.tp))} height={Math.abs(y(trade.entry) - y(trade.tp))} fill="#10b981" opacity={0.12} />
-                <rect x={x0} width={Math.max(0, x1 - x0)} y={Math.min(y(trade.entry), y(trade.sl))} height={Math.abs(y(trade.entry) - y(trade.sl))} fill="#f43f5e" opacity={0.12} />
+                {trade.tp != null && <rect x={x0} width={Math.max(0, x1 - x0)} y={Math.min(y(trade.entry), y(trade.tp))} height={Math.abs(y(trade.entry) - y(trade.tp))} fill="#10b981" opacity={0.12} />}
+                <rect x={x0} width={Math.max(0, x1 - x0)} y={Math.min(y(trade.entry), y(trade.sl0 ?? trade.sl))} height={Math.abs(y(trade.entry) - y(trade.sl0 ?? trade.sl))} fill="#f43f5e" opacity={0.12} />
               </>
             );
           })()}
@@ -305,8 +305,9 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
           {trade?.level != null && hline(trade.level, "#fbbf24", `${long ? "Buy" : "Sell"} limit ${trade.level}`, 0, "2 4")}
           {filled && fillK >= 0 && <>
             {hline(trade.entry, "#94a3b8", `Entry ${trade.entry}`, x(fillK), "6 4")}
+            {trade.sl0 != null && Math.abs(trade.sl0 - trade.sl) > 1e-6 && hline(trade.sl0, "#f43f5e", `SL ${trade.sl0} (start)`, x(fillK), "3 5")}
             {hline(trade.sl, "#f43f5e", `SL ${trade.sl}`, x(fillK), "none")}
-            {hline(trade.tp, "#10b981", `TP ${trade.tp}`, x(fillK), "none")}
+            {trade.tp != null && hline(trade.tp, "#10b981", `TP ${trade.tp}`, x(fillK), "none")}
           </>}
 
           {/* candles (only the ones on screen) */}
@@ -389,7 +390,7 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
         {filled && <>
           {tag(trade.entry, "#475569", trade.entry.toFixed(1), "en")}
           {tag(trade.sl, "#e11d48", trade.sl.toFixed(1), "sl")}
-          {tag(trade.tp, "#059669", trade.tp.toFixed(1), "tp")}
+          {trade.tp != null && tag(trade.tp, "#059669", trade.tp.toFixed(1), "tp")}
         </>}
 
         {/* crosshair */}

@@ -10,6 +10,12 @@ How the entry works (this matters because the level is derived from a FUTURES st
   * mode "market": filled at the open of the first bar after the signal (what a market order sent at the
     candle close would get).
   * `tps` = take-profit levels in R. One order per level, all sharing the entry and stop (the bot's ladder).
+  * Stop management (all optional, in R = multiples of the initial stop distance):
+      be_r        once price has moved this far in favour, the stop moves to the entry price (breakeven);
+      trail_start_r  from this much profit on, the stop follows the best price at a distance of
+      trail_r        this many R behind it; it only ever moves toward profit.
+    A new stop value applies from the NEXT bar on (the order of highs and lows inside a bar is unknown),
+    so management can never make a result look better than it could have been.
 
 Other conservative assumptions:
   * MT5 bars are BID. Buys pay the ask (bid + spread); shorts sell at the bid and exit on the ask.
@@ -19,6 +25,9 @@ Other conservative assumptions:
   * Stop distance (1R) = the structural stop when the signal has one (beyond the rejection candle),
     otherwise atr_mult * ATR(14) of the bars before the signal.
 """
+
+
+RUNNER = 50.0  # a take-profit level at or above this means "no target": only the (trailing) stop ends that order
 
 
 def _atr(prev: list[dict], n: int = 14) -> float:
@@ -47,6 +56,9 @@ def simulate(
     sl_price: float | None = None,
     mode: str = "limit",
     tps: list[float] | None = None,
+    be_r: float | None = None,
+    trail_start_r: float | None = None,
+    trail_r: float | None = None,
 ) -> dict:
     """before: bars preceding the signal (ascending). after: bars from signal time on (ascending)."""
     if len(before) < 15:
@@ -65,9 +77,9 @@ def simulate(
         abs(level - sl_price) if sl_price is not None else atr * atr_mult
     )  # structural stop beats the ATR stop
     side = "buy" if long else "sell"
-    levels = sorted(
-        {rr, *(tps or [])}
-    )  # every take-profit being tracked; `rr` is the primary one
+    # every take-profit being tracked. With a ladder (`tps`) each entry is one order; without one `rr` is the only target.
+    levels = sorted(set(tps)) if tps else [rr]
+    rr = min(levels) if tps else rr  # the target used for progress messages
 
     ctx = before[
         -900:
@@ -180,7 +192,7 @@ def simulate(
     else:
         sl = entry - risk if long else entry + risk
     tp_of = {r: (entry + r * risk if long else entry - r * risk) for r in levels}
-    tp = tp_of[rr]
+    tp = tp_of[rr] if rr < RUNNER else None
     gap = mode == "limit" and (
         (long and fb["open"] < level) or (not long and fb["open"] > level)
     )
@@ -202,10 +214,15 @@ def simulate(
             "i": fill_i,
             "t": fb["time"],
             "msg": f"ATR(14)={atr:.2f}  1R={risk:.2f}  SL {sl:.2f}  TP "
-            + " / ".join(f"{tp_of[r]:.2f} ({r:g}R)" for r in levels),
+            + " / ".join("runner (no target)" if r >= RUNNER else f"{tp_of[r]:.2f} ({r:g}R)" for r in levels),
         }
     )
 
+    sl0 = sl
+    sl_path = [{"idx": fill_i, "sl": round(sl, 2)}]
+    be_done = False
+    best_px = entry  # best price reached since the fill (high for buys, low + spread for sells)
+    last_logged_sl = sl
     done: dict[float, dict] = {}  # take-profit level (R) -> how that trade ended
     best_r = 0.0
     milestone = 0.5
@@ -227,20 +244,24 @@ def simulate(
                 r
                 for r in levels
                 if r not in done
+                and r < RUNNER
                 and ((b["high"] >= tp_of[r]) if long else (b["low"] + bsp <= tp_of[r]))
             ]
         )
         if hit_sl:
+            r_sl = ((sl - entry) if long else (entry - sl)) / risk
+            kind = "Win" if r_sl > 0.05 else "Loss" if r_sl < -0.05 else "Break-even"
             for r in levels:
                 if r not in done:
-                    done[r] = {"outcome": "Loss", "r": -1.0, "idx": i, "price": sl}
+                    done[r] = {"outcome": kind, "r": round(r_sl, 2), "idx": i, "price": sl}
             both = (
                 " (a target was also touched in the same bar - stop assumed first)"
                 if hits
                 else ""
             )
+            label = "Stop Loss" if sl == sl0 else "Stop" + (" (breakeven)" if kind == "Break-even" else " (trailing)")
             ev.append(
-                {"i": i, "t": b["time"], "msg": f"Stop Loss hit at {sl:.2f}{both}"}
+                {"i": i, "t": b["time"], "msg": f"{label} hit at {sl:.2f}, {r_sl:+.2f}R{both}"}
             )
         else:
             for r in hits:
@@ -259,6 +280,24 @@ def simulate(
         if len(done) == len(levels):
             last = i
             break
+        if i > fill_i and not hit_sl and (be_r or trail_r):
+            best_px = max(best_px, b["high"]) if long else min(best_px, b["low"] + bsp)
+            prof = ((best_px - entry) if long else (entry - best_px)) / risk
+            new_sl = sl
+            if be_r and not be_done and prof >= be_r:
+                be_done = True
+                new_sl = entry
+                ev.append({"i": i, "t": b["time"], "msg": f"Price moved +{be_r:g}R: stop moved to breakeven at {entry:.2f}"})
+                sl_path.append({"idx": i, "sl": round(entry, 2)})
+                sl, last_logged_sl = entry, entry
+            if trail_r and prof >= (trail_start_r if trail_start_r is not None else (be_r or 0)):
+                cand = (best_px - trail_r * risk) if long else (best_px + trail_r * risk)
+                if (cand > sl) if long else (cand < sl):
+                    sl = cand
+                    sl_path.append({"idx": i, "sl": round(sl, 2)})
+                    if abs(sl - last_logged_sl) >= 0.25 * risk:
+                        last_logged_sl = sl
+                        ev.append({"i": i, "t": b["time"], "msg": f"Trailing stop moved to {sl:.2f} ({((sl - entry) if long else (entry - sl)) / risk:+.2f}R locked)"})
         if i > fill_i and not hit_sl:
             best_r = max(best_r, fav / risk)
             while best_r >= milestone and milestone < rr:
@@ -285,13 +324,16 @@ def simulate(
         "fill_time": fb["time"],
         "entry_time": fb["time"],
         "entry": round(entry, 2),
-        "sl": round(sl, 2),
-        "tp": round(tp, 2),
+        "sl": round(sl0, 2),
+        "tp": round(tp, 2) if tp is not None else None,
+        "sl_path": sl_path,
+        "manage": {"be_r": be_r, "trail_start_r": trail_start_r, "trail_r": trail_r},
     }
     legs = [
         {
             "r_target": r,
-            "tp": round(tp_of[r], 2),
+            "runner": r >= RUNNER,
+            "tp": None if r >= RUNNER else round(tp_of[r], 2),
             **(
                 {"outcome": "Open"}
                 if r not in done
@@ -308,7 +350,6 @@ def simulate(
     if tps:
         res["legs"] = legs
         res["total_r"] = round(sum(l.get("r", 0.0) for l in legs), 2)
-    p = done.get(rr)
     if len(done) < len(levels):
         ev.append(
             {
@@ -317,25 +358,31 @@ def simulate(
                 "msg": "Out of data - trade still open",
             }
         )
-        if (
-            p
-        ):  # the primary trade is finished even though a further target is still running
-            res.update(primary_outcome=p["outcome"], primary_r=p["r"])
-        return {**res, "status": "open"}
+        return {**res, "status": "open", "sl_now": round(sl, 2)}
+    idxs = [done[r]["idx"] for r in levels]
+    end = max(idxs)
+    if tps:  # headline = average R per order of the ladder (what the bot's orders earned together)
+        r_avg = round(res["total_r"] / len(tps), 2)
+    else:
+        r_avg = done[rr]["r"]
+    outcome = "Win" if r_avg > 0.05 else "Loss" if r_avg < -0.05 else "Break-even"
     ev.append(
         {
-            "i": p["idx"],
-            "t": after[p["idx"]]["time"],
-            "msg": f"Trade closed at {p['r']:+.1f}R ({p['outcome']})",
+            "i": end,
+            "t": after[end]["time"],
+            "msg": f"Trade closed at {r_avg:+.2f}R ({outcome})"
+            + (f", {res['total_r']:+.2f}R across {len(tps)} orders" if tps else ""),
         }
     )
+    ex = done[rr] if not tps else done[max(levels, key=lambda r: done[r]["idx"])]
     return {
         **res,
         "status": "closed",
-        "outcome": p["outcome"],
-        "r": p["r"],
-        "exit_time": after[p["idx"]]["time"],
-        "exit_price": round(p["price"], 2),
-        "exit_idx": p["idx"],
-        "bars_held": p["idx"] - fill_i + 1,
+        "outcome": outcome,
+        "r": r_avg,
+        "exit_time": after[end]["time"],
+        "exit_price": round(ex["price"], 2),
+        "exit_idx": end,
+        "bars_held": end - fill_i + 1,
+        "sl_now": round(sl, 2),
     }

@@ -1,7 +1,8 @@
 import { useStore } from "./store";
 
-// Same host the page was opened from, so it also works from a phone on the LAN.
-const BASE = `http://${window.location.hostname}:8000`;
+// Development (Vite on :5173): the backend is on the same host, port 8000.
+// Production (built site served by the backend itself): the same origin, so the page and the API share one address.
+const BASE = import.meta.env.DEV ? `http://${window.location.hostname}:8000` : "";
 
 async function req(path, opts = {}) {
   const token = useStore.getState().token;

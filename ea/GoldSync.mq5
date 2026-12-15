@@ -4,7 +4,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Your Trading Project"
 #property link      ""
-#property version   "1.11"
+#property version   "1.12"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -74,6 +74,7 @@ int OnInit()
   {
    Print("GoldSync EA started. Syncing to: ", Server_URL);
    g_key = CleanKey(API_Key);
+   GlobalVariablesDeleteAll("GS", TimeCurrent() - 30 * 86400);   // forget stop-management data of orders older than 30 days
    if(StringLen(g_key) == 0)   // nothing typed in the input: use the key file instead (no copy and paste needed)
      {
       g_key = CleanKey(LoadKeyFile());
@@ -123,8 +124,54 @@ void OnDeinit(const int reason)
    EventKillTimer();
   }
 
+//+------------------------------------------------------------------+
+//| Stop management: breakeven, then trail behind the best price.    |
+//| Same rules as the simulator (distances come with the order).      |
+//+------------------------------------------------------------------+
+void ManagePositions()
+  {
+   if(!OrdersEnabled() || !AlgoOn()) return;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double minDist = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point + 2 * _Point;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != Magic) continue;
+      string cm = PositionGetString(POSITION_COMMENT);
+      if(StringFind(cm, "GS#") != 0) continue;
+      string k = "GS" + StringSubstr(cm, 3);
+      if(!GlobalVariableCheck(k + "_be")) continue;
+      double be = GlobalVariableGet(k + "_be"), ts = GlobalVariableGet(k + "_ts"), tr = GlobalVariableGet(k + "_tr");
+      if(be <= 0 && tr <= 0) continue;
+      bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      double open = PositionGetDouble(POSITION_PRICE_OPEN), sl = PositionGetDouble(POSITION_SL), tp = PositionGetDouble(POSITION_TP);
+      double best = GlobalVariableGet(k + "_best");
+      if(best == 0) best = open;
+      best = buy ? MathMax(best, bid) : MathMin(best, ask);
+      GlobalVariableSet(k + "_best", best);
+      double prof = buy ? best - open : open - best;
+      double nsl = sl;
+      bool is_be = false;
+      if(be > 0 && prof >= be && (buy ? (sl < open) : (sl == 0 || sl > open))) { nsl = open; is_be = true; }
+      if(tr > 0 && prof >= (ts > 0 ? ts : be))
+        {
+         double cand = buy ? best - tr : best + tr;
+         if(buy ? (cand > nsl) : (nsl == 0 || cand < nsl)) { nsl = cand; is_be = false; }
+        }
+      nsl = NormalizeDouble(nsl, _Digits);
+      if(MathAbs(nsl - sl) < 2 * _Point) continue;
+      if(!is_be && MathAbs(nsl - sl) < MathMax(10 * _Point, tr * 0.1)) continue;   // do not spam the broker with tiny steps
+      if(buy ? (nsl > bid - minDist) : (nsl < ask + minDist)) continue;            // too close to the market, try on a later tick
+      if(trade.PositionModify(t, nsl, tp))
+         Print("GoldSync ", cm, " stop moved ", sl, " -> ", nsl, is_be ? " (breakeven)" : " (trailing)");
+      else
+         Print("GoldSync ", cm, " stop move failed: ", trade.ResultRetcodeDescription());
+     }
+  }
+
 void OnTimer()
   {
+   ManagePositions();
    if(Send_Live_Candle) SendBar(_Symbol, PERIOD_M5, 0);   // forming candle; the closed one overwrites it later
    PollSignals();
    Heartbeat();
@@ -135,6 +182,7 @@ void OnTimer()
 //+------------------------------------------------------------------+
 void OnTick()
   {
+   ManagePositions();
    CheckLiveTouches();
 
    // Check if a new bar has formed on M5 to trigger a send
@@ -412,8 +460,9 @@ string PositionsJson()
       ulong t = PositionGetTicket(i);
       if(t == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != Magic) continue;
       if(out != "") out += ",";
-      out += StringFormat("{\"ticket\":%I64u,\"comment\":\"%s\",\"price_open\":%.5f,\"profit\":%.2f}",
+      out += StringFormat("{\"ticket\":%I64u,\"comment\":\"%s\",\"price_open\":%.5f,\"sl\":%.5f,\"profit\":%.2f}",
                           t, Esc(PositionGetString(POSITION_COMMENT)), PositionGetDouble(POSITION_PRICE_OPEN),
+                          PositionGetDouble(POSITION_SL),
                           PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP));
      }
    return out;
@@ -471,12 +520,13 @@ string ClosedJson()
 
 bool CheckStops(const bool is_buy, const double ref, const double sl, const double tp, string &why)
   {
-   if(is_buy && (sl >= ref || tp <= ref)) { why = "stop/target on the wrong side of the price"; return false; }
-   if(!is_buy && (sl <= ref || tp >= ref)) { why = "stop/target on the wrong side of the price"; return false; }
+   if(is_buy && (sl >= ref || (tp > 0 && tp <= ref))) { why = "stop/target on the wrong side of the price"; return false; }   // tp = 0: runner, no target
+   if(!is_buy && (sl <= ref || (tp > 0 && tp >= ref))) { why = "stop/target on the wrong side of the price"; return false; }
    return true;
   }
 
-void PlaceOrder(const long id, const bool is_buy, double vol, double entry, double sl, double tp, const bool market)
+void PlaceOrder(const long id, const bool is_buy, double vol, double entry, double sl, double tp, const bool market,
+                const double be_dist, const double trail_start_dist, const double trail_dist)
   {
    string why = "";
    if(!OrdersEnabled() || !AlgoOn())
@@ -531,7 +581,17 @@ void PlaceOrder(const long id, const bool is_buy, double vol, double entry, doub
         }
      }
    if(!ok) AddFailure(id, trade.ResultRetcodeDescription() + " (" + IntegerToString((int)trade.ResultRetcode()) + ")");
-   else Print("GoldSync placed ", comment, " ", is_buy ? "BUY" : "SELL", " ", vol, " ", _Symbol, " entry ", entry, " SL ", sl, " TP ", tp);
+   else
+     {
+      // stop management for this order (survives an EA or terminal restart: global variables are saved by MT5)
+      string k = "GS" + IntegerToString(id);
+      GlobalVariableSet(k + "_be", be_dist);
+      GlobalVariableSet(k + "_ts", trail_start_dist);
+      GlobalVariableSet(k + "_tr", trail_dist);
+      GlobalVariableSet(k + "_best", 0);
+      Print("GoldSync placed ", comment, " ", is_buy ? "BUY" : "SELL", " ", vol, " ", _Symbol, " entry ", entry, " SL ", sl, " TP ", tp,
+            " manage: BE ", be_dist, " trail from ", trail_start_dist, " by ", trail_dist);
+     }
   }
 
 void CancelOrder(const ulong ticket)
@@ -551,7 +611,7 @@ void Heartbeat()
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL ? "real" :
       ((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "demo" : "contest"));
 
-   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.11\",\"account\":" + acc
+   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.12\",\"account\":" + acc
                + ",\"orders_enabled\":" + (OrdersEnabled() ? "true" : "false")
                + ",\"algo\":" + (AlgoOn() ? "true" : "false")
                + ",\"positions\":[" + PositionsJson() + "],\"pendings\":[" + PendingsJson()
@@ -576,7 +636,8 @@ void Heartbeat()
       if(k >= 8 && f[0] == "PLACE")
         {
          if(f[2] != _Symbol) continue;
-         PlaceOrder(StringToInteger(f[1]), f[3] == "buy", StringToDouble(f[4]), StringToDouble(f[5]), StringToDouble(f[6]), StringToDouble(f[7]), k >= 9 && f[8] == "1");
+         PlaceOrder(StringToInteger(f[1]), f[3] == "buy", StringToDouble(f[4]), StringToDouble(f[5]), StringToDouble(f[6]), StringToDouble(f[7]), k >= 9 && f[8] == "1",
+                    k >= 12 ? StringToDouble(f[9]) : 0, k >= 12 ? StringToDouble(f[10]) : 0, k >= 12 ? StringToDouble(f[11]) : 0);
         }
       else if(k >= 3 && f[0] == "CANCEL")
          CancelOrder((ulong)StringToInteger(f[2]));

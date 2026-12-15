@@ -142,6 +142,7 @@ def run(
     fill_window=24,
     filt=None,
     m5=None,
+    manage=None,
 ):
     crypto = SYMBOLS[symbol]
     m5 = m5 or load_m5(symbol)
@@ -163,7 +164,8 @@ def run(
             skipped["gap"] += 1
             continue
         res = simulate(
-            before, after, e["dir"], level, 1.0, rr, POINT, fill_window, sl, mode, tps
+            before, after, e["dir"], level, 1.0, rr, POINT, fill_window, sl, mode, tps,
+            **(manage or {}),
         )
         if res["status"] == "no_fill":
             skipped["no_fill"] += 1
@@ -222,6 +224,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tf", type=int, default=15)
     ap.add_argument("--swing", type=int, default=3)
+    ap.add_argument("--only", default="", help="manage = only the stop-management experiments")
     a = ap.parse_args()
     data = {s: load_m5(s) for s in SYMBOLS}
     for s, m in data.items():
@@ -239,6 +242,7 @@ def main():
         rules=None,
         filt=None,
         swing=None,
+        manage=None,
     ):
         allt, sk = [], {"no_fill": 0}
         for s in SYMBOLS:
@@ -254,10 +258,43 @@ def main():
                 24,
                 filt,
                 data[s],
+                manage,
             )
             allt += t
             sk["no_fill"] += k["no_fill"]
         print(fmt(label, allt, sk))
+
+    if a.only == "manage":
+        # Market entry, structure stop with a 0.75 ATR floor (the current default), unless stated.
+        base = floor_stop(0.75)
+        print("\n== STOP MANAGEMENT (market entry, 2R target unless stated; stop changes apply from the next bar) ==")
+        go("no management (current)", base, "market")
+        for be in (0.75, 1.0, 1.5):
+            go(f"breakeven at +{be:g}R", base, "market", manage={"be_r": be})
+        for be, ts, tr in ((1.0, 1.0, 1.0), (1.0, 1.5, 1.0), (1.0, 1.0, 0.75), (1.0, 1.5, 0.75), (1.0, 2.0, 1.0), (1.5, 1.5, 1.0)):
+            go(f"BE +{be:g}R, trail from +{ts:g}R by {tr:g}R", base, "market", manage={"be_r": be, "trail_start_r": ts, "trail_r": tr})
+        print("-- runner (no fixed target: only the stop ends it) --")
+        for be, ts, tr in ((1.0, 1.0, 1.0), (1.0, 1.5, 1.0), (1.0, 1.5, 1.5), (1.0, 2.0, 1.5)):
+            go(f"runner BE +{be:g}R, trail +{ts:g}R by {tr:g}R", base, "market", rr=50.0, manage={"be_r": be, "trail_start_r": ts, "trail_r": tr})
+        print("-- ladder 1/2/3 --")
+        go("ladder 1/2/3, no management", base, "market", tps=[1, 2, 3])
+        go("ladder 1/2/3 + BE +1R", base, "market", tps=[1, 2, 3], manage={"be_r": 1.0})
+        go("ladder 1/2/3 + BE +1R + trail 1.5R by 1R", base, "market", tps=[1, 2, 3], manage={"be_r": 1.0, "trail_start_r": 1.5, "trail_r": 1.0})
+        print("-- mixed ladder: two fixed targets + one runner --")
+        mg = {"be_r": 1.0, "trail_start_r": 1.5, "trail_r": 1.5}
+        go("1R / 2R / runner (BE 1, trail 1.5 by 1.5)", base, "market", rr=2.0, tps=[1, 2, 50], manage=mg)
+        go("1R / runner / runner", base, "market", rr=2.0, tps=[1, 50, 50], manage=mg)
+        go("2R / runner / runner", base, "market", rr=2.0, tps=[2, 50, 50], manage=mg)
+        print("-- wider initial stop via ATR floor, runner with BE +1R, trail +1.5R by 1.5R --")
+        for fm in (0.75, 1.0, 1.25, 1.5, 2.0):
+            go(f"stop floor {fm:g} ATR, runner", floor_stop(fm), "market", rr=50.0, manage=mg)
+        print("-- wider initial stop (structure stop, protected level) --")
+        wide = protected_floor(0.75)
+        go("protected stop, no management", wide, "market")
+        go("protected stop + BE +1R", wide, "market", manage={"be_r": 1.0})
+        go("protected stop + BE +1R + trail 1.5R by 1R", wide, "market", manage={"be_r": 1.0, "trail_start_r": 1.5, "trail_r": 1.0})
+        go("protected stop + runner BE1 trail 1.5 by 1.5", wide, "market", rr=50.0, manage={"be_r": 1.0, "trail_start_r": 1.5, "trail_r": 1.5})
+        return
         return allt
 
     print(

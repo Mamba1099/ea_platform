@@ -39,6 +39,7 @@ export default function SettingsScreen() {
         struct_tf: Number(sim.struct_tf), struct_swing: Math.round(Number(sim.struct_swing)),
         entry_retrace: Number(sim.entry_retrace), entry_wick: Number(sim.entry_wick), entry_buffer: Number(sim.entry_buffer),
         entry_floor: Number(sim.entry_floor), entry_mode: sim.entry_mode,
+        manage_be_r: Number(sim.manage_be_r), manage_trail_start_r: Number(sim.manage_trail_start_r), manage_trail_r: Number(sim.manage_trail_r),
       });
       setMsg("Saved. Applies to trades not yet closed.");
     } catch (e) { setMsg(e.message); }
@@ -77,6 +78,9 @@ export default function SettingsScreen() {
                 ["sim_rr", "Take profit (R multiple of the stop distance)"],
                 ["entry_buffer", "Stop buffer beyond the rejection candle (x ATR14)"],
                 ["entry_floor", "Minimum stop distance (x ATR14, 0 = off). Stops tighter than this are widened"],
+                ["manage_be_r", "Move the stop to breakeven after this much profit (R, 0 = off)"],
+                ["manage_trail_start_r", "Start trailing the stop after this much profit (R)"],
+                ["manage_trail_r", "Trail the stop this far behind the best price (R, 0 = off)"],
                 ["entry_retrace", "Min pullback of the last leg before an entry (0 to 1)"],
                 ["entry_wick", "Min rejection wick as a multiple of the candle body"],
                 ["sim_fill_bars", "Limit order expires after (M5 bars)"],

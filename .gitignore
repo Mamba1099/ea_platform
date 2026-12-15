@@ -8,7 +8,11 @@ seed_users.json
 market_data.db
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 
 # compiled / backup EA files
 *.ex5
 *.bak
+
+logs/

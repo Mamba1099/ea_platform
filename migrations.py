@@ -15,7 +15,6 @@ use a migration for anything that changes a table that may already hold data.
 """
 
 import os
-import shutil
 import sqlite3
 
 
@@ -27,9 +26,17 @@ def _drop_barchart_columns(conn: sqlite3.Connection):
             conn.execute(f"ALTER TABLE analyses DROP COLUMN {c}")
 
 
+def _add_sl_now(conn: sqlite3.Connection):
+    """The stop an open order has right now (it moves with breakeven and trailing)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_orders)")}
+    if "sl_now" not in cols:
+        conn.execute("ALTER TABLE bot_orders ADD COLUMN sl_now REAL")
+
+
 MIGRATIONS = [
     _drop_barchart_columns,  # 1
-    # 2: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN slippage REAL"]
+    _add_sl_now,  # 2
+    # 3: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN slippage REAL"]
 ]
 
 
@@ -56,7 +63,11 @@ def run(db_file: str, migrations=None) -> list[int]:
             return applied
         backup = f"{db_file}.v{v}.bak"
         if not os.path.exists(backup):
-            shutil.copy2(db_file, backup)
+            dst = sqlite3.connect(backup)
+            try:
+                conn.backup(dst)  # consistent copy, includes data still in the WAL file
+            finally:
+                dst.close()
         for n, step in enumerate(pending, start=v + 1):
             conn.execute("BEGIN")
             try:

@@ -4,6 +4,7 @@ import { dayTime } from "../../simMetrics";
 const OUT = {
   Win: ["text-emerald-400", (a) => `+${a.r}R`],
   Loss: ["text-rose-400", (a) => `${a.r}R`],
+  "Break-even": ["text-slate-300", () => "0R"],
   "No Fill": ["text-slate-400", () => "No fill"],
 };
 

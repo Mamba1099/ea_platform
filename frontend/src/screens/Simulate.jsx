@@ -104,25 +104,34 @@ export default function SimulateScreen() {
   const events = useMemo(() => (res?.events ?? []).filter((e) => e.i <= upto), [res, upto]);
   const lines = useMemo(() => events.map((e) => ({ t: clock(e.t).slice(6), msg: e.msg })), [events]);
   const t0 = res?.events?.[0]?.t;
+  // the stop the trade has at the replay position: it moves to breakeven and then trails behind price
+  const slNow = useMemo(() => {
+    const path = res?.sl_path;
+    if (!path?.length) return res?.sl;
+    let v = path[0].sl;
+    for (const p of path) if (p.idx <= upto) v = p.sl;
+    return v;
+  }, [res, upto]);
   const trade = useMemo(() => res && {
-    direction: res.direction, level: res.level, entry: res.entry, sl: res.sl, tp: res.tp,
+    direction: res.direction, level: res.level, entry: res.entry, sl: slNow ?? res.sl, sl0: res.sl, tp: res.tp,
     fillIdx: res.fill_idx, exitIdx: res.exit_idx, exitPrice: res.exit_price, r: res.r, status: res.status,
-  }, [res]);
+  }, [res, slNow]);
 
   const sell = res?.direction === "Reversal Down";
   const win = res?.outcome === "Win";
+  const flat = res?.outcome === "Break-even";
 
   // ---- hero: what the trade is, and what it is doing right now
   let big = "Waiting", bigTone = "text-amber-300", label = "Order", sub = "";
   if (res && m) {
-    if (done && res.status === "closed") { big = `${sgn(res.r, 1)}R`; bigTone = win ? "text-emerald-400" : "text-rose-400"; label = `Final · ${res.outcome}`; sub = `Held ${res.bars_held * 5} min`; }
+    if (done && res.status === "closed") { big = `${sgn(res.r, 1)}R`; bigTone = win ? "text-emerald-400" : flat ? "text-slate-300" : "text-rose-400"; label = `Final · ${res.outcome}`; sub = `Held ${res.bars_held * 5} min`; }
     else if (done && res.status === "no_fill") { big = "No fill"; bigTone = "text-slate-300"; label = "Final"; sub = "0R, not counted"; }
     else if (m.filled) { big = `${sgn(m.r)}R`; bigTone = m.r >= 0 ? "text-emerald-400" : "text-rose-400"; label = done ? "Open at end of data" : "Live"; sub = `${m.minutes} min in trade`; }
     else { big = "Waiting"; label = "Order"; sub = m.gap != null ? `Limit ${res.level} · ${m.gap.toFixed(2)} away` : `Limit ${res.level}`; }
   }
-  const heroTone = done && res?.status === "closed" ? (win ? "border-emerald-600 bg-emerald-500/10" : "border-rose-600 bg-rose-500/10") : m?.filled ? "border-blue-600/60 bg-blue-500/5" : "border-slate-700 bg-slate-800";
+  const heroTone = done && res?.status === "closed" ? (win ? "border-emerald-600 bg-emerald-500/10" : flat ? "border-slate-600 bg-slate-700/30" : "border-rose-600 bg-rose-500/10") : m?.filled ? "border-blue-600/60 bg-blue-500/5" : "border-slate-700 bg-slate-800";
 
-  const marks = res && last > first ? [res.fill_idx != null && ["Fill", res.fill_idx, "bg-blue-400"], res.exit_idx != null && res.status === "closed" && ["Exit", res.exit_idx, win ? "bg-emerald-400" : "bg-rose-400"], [ "Signal", 0, "bg-slate-400"]].filter(Boolean) : [];
+  const marks = res && last > first ? [res.fill_idx != null && ["Fill", res.fill_idx, "bg-blue-400"], res.exit_idx != null && res.status === "closed" && ["Exit", res.exit_idx, win ? "bg-emerald-400" : flat ? "bg-slate-400" : "bg-rose-400"], [ "Signal", 0, "bg-slate-400"]].filter(Boolean) : [];
 
   const controls = res?.bars?.length > 0 && (
     <div className="bg-slate-900 border-t border-slate-800 px-3 pt-3 pb-2.5 space-y-2">
@@ -255,11 +264,11 @@ export default function SimulateScreen() {
                       <div className="mt-3 rounded-lg border border-slate-700 p-2.5">
                         <p className="text-[11px] uppercase tracking-wide text-slate-500 mb-1.5">Orders per signal (as the bot sends them)</p>
                         <ul className="space-y-1">
-                          {res.legs.map((l) => {
+                          {res.legs.map((l, i) => {
                             const hit = l.exit_idx != null && l.exit_idx <= upto;
                             return (
-                              <li key={l.r_target} className="flex justify-between text-xs">
-                                <span className="text-slate-300">TP {l.r_target}R · {l.tp}</span>
+                              <li key={i} className="flex justify-between text-xs">
+                                <span className="text-slate-300">{l.runner ? "Runner (no target)" : `TP ${l.r_target}R · ${l.tp}`}</span>
                                 <span className={hit ? (l.outcome === "Win" ? "text-emerald-400" : "text-rose-400") : "text-slate-500"}>{hit ? `${l.outcome} ${sgn(l.r, 1)}R` : "open"}</span>
                               </li>
                             );
@@ -284,7 +293,7 @@ export default function SimulateScreen() {
                 <div className="grid grid-cols-3 gap-2">
                   <Stat label="Entry" value={res.entry} />
                   <Stat label="Stop" value={res.sl} tone="text-rose-400" sub={`${m.risk.toFixed(2)} pts`} />
-                  <Stat label="Target" value={res.tp} tone="text-emerald-400" sub={`1 : ${(m.reward / m.risk).toFixed(1)}`} />
+                  <Stat label="Target" value={res.tp ?? "Runner"} tone="text-emerald-400" sub={res.tp != null ? `1 : ${(m.reward / m.risk).toFixed(1)}` : "stop-managed"} />
                 </div>
               )}
             </div>

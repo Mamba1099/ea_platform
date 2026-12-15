@@ -9,7 +9,7 @@ from bisect import bisect_right
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
 import config
@@ -45,6 +45,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend", "dist")
+_INDEX = os.path.join(_DIST, "index.html")
+
 SECRET_KEY = config.secret("SECRET_KEY", 48, 32)
 # The MT5 EA sends this; set the same value in the EA's API_Key input. Any length of 32 or more is accepted.
 API_KEY = config.secret("EA_API_KEY", 24, 32)
@@ -77,8 +80,18 @@ def ea_authorized(authorization: str | None) -> bool:
 DB_FILE = "market_data.db"
 
 
+def db_connect() -> sqlite3.Connection:
+    """Every database connection comes from here. WAL mode (set once in init_db) lets readers and the single writer
+    work at the same time; the 30 s wait lets a writer queue behind another writer instead of failing at once."""
+    conn = sqlite3.connect(DB_FILE, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA synchronous = NORMAL")  # safe with WAL, and much fewer disk syncs per write
+    return conn
+
+
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
+    conn.execute("PRAGMA journal_mode = WAL")  # persistent: stored in the database file
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS bars (
@@ -138,7 +151,7 @@ init_db()
 
 
 def get_setting(key: str):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     conn.close()
     return row[0] if row else None
@@ -161,7 +174,7 @@ def pick_symbol(symbol: str | None) -> str:
 
 
 def set_setting(key: str, value: str):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
     conn.commit()
     conn.close()
@@ -212,7 +225,7 @@ class Creds(BaseModel):
 
 @app.get("/api/auth/state")
 def auth_state():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     n = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     conn.close()
     return {"has_user": n > 0}
@@ -220,7 +233,7 @@ def auth_state():
 
 @app.post("/api/auth/register")
 def register(c: Creds):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
         conn.close()
         raise HTTPException(403, "An account already exists - sign in instead")
@@ -262,7 +275,7 @@ def login(c: Creds, request: Request):
     user = c.username.strip()
     key = f"{request.client.host if request.client else '?'}|{user.lower()}"
     _throttle(key)
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     row = conn.execute(
         "SELECT salt, pw_hash FROM users WHERE username=?", (user,)
     ).fetchone()
@@ -290,38 +303,42 @@ class BarData(BaseModel):
 
 @app.get("/")
 def read_root():
+    if os.path.exists(_INDEX):
+        return FileResponse(_INDEX)
     return {"status": "Backend is running and waiting for MT5 data."}
 
 
 @app.post("/api/ingest")
-async def ingest_bar(bar: BarData, authorization: str = Header(None)):
+def ingest_bar(bar: BarData, authorization: str = Header(None)):
     if not ea_authorized(authorization):
         raise HTTPException(status_code=401, detail="Invalid API Key")
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO bars (symbol, timeframe, time, open, high, low, close, volume, spread)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(symbol, timeframe, time) DO UPDATE SET
-            open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,
-            volume=excluded.volume, spread=excluded.spread
-    """,  # upsert: the EA re-sends the forming candle until it closes, then its final values
-        (
-            bar.symbol,
-            bar.timeframe,
-            bar.time,
-            bar.open,
-            bar.high,
-            bar.low,
-            bar.close,
-            bar.volume,
-            bar.spread,
-        ),
-    )
+    conn = db_connect()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO bars (symbol, timeframe, time, open, high, low, close, volume, spread)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, timeframe, time) DO UPDATE SET
+                open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,
+                volume=excluded.volume, spread=excluded.spread
+        """,  # upsert: the EA re-sends the forming candle until it closes, then its final values
+            (
+                bar.symbol,
+                bar.timeframe,
+                bar.time,
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.volume,
+                bar.spread,
+            ),
+        )
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
 
     return {"status": "success", "message": "Bar saved"}
 
@@ -331,34 +348,36 @@ class BulkBars(BaseModel):
 
 
 @app.post("/api/ingest/bulk")
-async def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
+def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
     """History backfill: many bars per request instead of one HTTP call per bar."""
     if not ea_authorized(authorization):
         raise HTTPException(status_code=401, detail="Invalid API Key")
     if len(body.bars) > 2000:
         raise HTTPException(422, "At most 2000 bars per request")
-    conn = sqlite3.connect(DB_FILE)
-    before = conn.total_changes
-    conn.executemany(
-        "INSERT OR IGNORE INTO bars (symbol, timeframe, time, open, high, low, close, volume, spread) VALUES (?,?,?,?,?,?,?,?,?)",
-        [
-            (
-                b.symbol,
-                b.timeframe,
-                b.time,
-                b.open,
-                b.high,
-                b.low,
-                b.close,
-                b.volume,
-                b.spread,
-            )
-            for b in body.bars
-        ],
-    )
-    conn.commit()
-    inserted = conn.total_changes - before
-    conn.close()
+    conn = db_connect()
+    try:
+        before = conn.total_changes
+        conn.executemany(
+            "INSERT OR IGNORE INTO bars (symbol, timeframe, time, open, high, low, close, volume, spread) VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    b.symbol,
+                    b.timeframe,
+                    b.time,
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.volume,
+                    b.spread,
+                )
+                for b in body.bars
+            ],
+        )
+        conn.commit()
+        inserted = conn.total_changes - before
+    finally:
+        conn.close()
     return {"status": "success", "received": len(body.bars), "inserted": inserted}
 
 
@@ -367,7 +386,7 @@ async def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
 
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 def status():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     rows = conn.execute(
         "SELECT symbol, timeframe, MAX(time), COUNT(*) FROM bars GROUP BY symbol, timeframe"
     ).fetchall()
@@ -394,7 +413,7 @@ def active_signals(authorization: str = Header(None)):
     if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
     cutoff = int(time.time()) - 2 * 86400
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     rows = conn.execute(
         """SELECT a.id, a.signal, a.result_json, a.created_at FROM analyses a
            LEFT JOIN trades t ON t.analysis_id = a.id
@@ -556,7 +575,7 @@ def market(
     n: int | None = None,
     symbol: str | None = None,
 ):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     try:
         return market_view(conn, sim_cfg(), at or int(time.time()), tf, n, symbol)
     finally:
@@ -580,7 +599,7 @@ def parity(symbol: str | None = None, tf: int = 15, count: int = 400):
         raise HTTPException(
             422, "Parity is checked on M15, M30 and H1 (M5 is the source data)"
         )
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     try:
         nat = conn.execute(
             "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe=? ORDER BY time DESC LIMIT ?",
@@ -652,7 +671,7 @@ class SaveSignal(BaseModel):
 def save_signal(body: SaveSignal):
     """Record a mapped entry as a permanent signal (append-only). Saving the same entry twice returns the first record."""
     cfg = sim_cfg()
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     try:
         v = market_view(
             conn, cfg, body.at or int(time.time()), body.tf, body.n, body.symbol
@@ -721,7 +740,7 @@ def _store_signal(conn, v: dict, e: dict) -> tuple[int, bool]:
 
 @app.get("/api/symbols", dependencies=[Depends(require_auth)])
 def symbols():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     now = int(time.time())
     out = []
     for sym, meta in SYMBOLS.items():
@@ -747,7 +766,7 @@ def symbols():
 
 @app.get("/api/analyses", dependencies=[Depends(require_auth)])
 def list_analyses():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     rows = conn.execute(
         """SELECT a.id, a.created_at, a.signal, a.result_json, t.outcome, t.r
            FROM analyses a LEFT JOIN trades t ON t.analysis_id = a.id ORDER BY a.id DESC"""
@@ -768,6 +787,7 @@ def list_analyses():
 
 # ---------------------------------------------------------------- simulation
 
+RUNNER_R = 50.0  # the simulator's name for "no take-profit"
 SIM_DEFAULTS = {
     "sim_atr_mult": "1.0",
     "sim_rr": "2.0",
@@ -782,7 +802,23 @@ SIM_DEFAULTS = {
     "entry_buffer": "0.2",
     "entry_floor": "0.75",  # minimum stop distance in ATR14 (backtest: removes noise-sized stops)
     "entry_mode": "market",  # market = fill at the next open; limit = wait for price to return to the entry
+    # Stop management after the fill, in R (multiples of the initial stop distance). 0 turns a step off.
+    "manage_be_r": "1.0",  # move the stop to breakeven once price is this far in profit
+    "manage_trail_start_r": "1.5",  # start trailing at this much profit
+    "manage_trail_r": "1.5",  # keep the stop this far behind the best price
 }
+
+
+def manage_args(cfg: dict) -> dict:
+    """Stop-management settings as the simulator's arguments (None = that step is off)."""
+    f = lambda k: float(cfg[k]) or None  # noqa: E731
+    return {"be_r": f("manage_be_r"), "trail_start_r": f("manage_trail_start_r"), "trail_r": f("manage_trail_r")}
+
+
+def sim_tps() -> list[float] | None:
+    """The bot's take-profit ladder for the simulator. A level of 0 means a runner (no target)."""
+    t = [RUNNER_R if x == 0 else x for x in bot_cfg()["tps"]]
+    return t or None
 
 
 def sim_cfg() -> dict:
@@ -800,6 +836,9 @@ class SimCfg(BaseModel):
     entry_buffer: float = 0.2
     entry_floor: float = 0.75
     entry_mode: str = "market"
+    manage_be_r: float = 1.0
+    manage_trail_start_r: float = 1.5
+    manage_trail_r: float = 1.5
 
 
 @app.get("/api/settings/sim", dependencies=[Depends(require_auth)])
@@ -815,6 +854,9 @@ def write_sim_cfg(c: SimCfg):
         or c.entry_wick < 0
         or c.entry_buffer < 0
         or c.entry_floor < 0
+        or not 0 <= c.manage_be_r <= 10
+        or not 0 <= c.manage_trail_start_r <= 20
+        or not 0 <= c.manage_trail_r <= 10
     ):
         raise HTTPException(
             422, "R target must be positive, pullback 0-1, wick and buffer not negative"
@@ -832,7 +874,7 @@ def write_sim_cfg(c: SimCfg):
 
 @app.post("/api/simulate/{analysis_id}", dependencies=[Depends(require_auth)])
 def run_simulation(analysis_id: int):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     conn.row_factory = sqlite3.Row
     a = conn.execute("SELECT * FROM analyses WHERE id=?", (analysis_id,)).fetchone()
     if not a:
@@ -896,7 +938,8 @@ def run_simulation(analysis_id: int):
             int(float(cfg["sim_fill_bars"])),
             analysis.get("sl"),
             cfg["entry_mode"],
-            bot_cfg()["tps"] or None,
+            sim_tps(),
+            **manage_args(cfg),
         )
     except ValueError as e:
         conn.close()
@@ -923,6 +966,7 @@ def run_simulation(analysis_id: int):
             "rr": cfg["sim_rr"],
             "mode": cfg["entry_mode"],
             "tps": bot_cfg()["tps"],
+            **manage_args(cfg),
         },
     )
     if res["status"] not in ("closed", "no_fill"):
@@ -989,7 +1033,7 @@ def entry_context(conn, cfg: dict, aid: int, j: dict) -> dict | None:
 
 @app.get("/api/dashboard", dependencies=[Depends(require_auth)])
 def dashboard():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     an = conn.execute(
         "SELECT id, created_at, signal, result_json FROM analyses ORDER BY id DESC"
     ).fetchall()
@@ -1023,7 +1067,7 @@ def dashboard():
     by_h: dict[str, list[float]] = {}
     by_s: dict[str, list[float]] = {}
     cfg_ = sim_cfg()
-    ctx_conn = sqlite3.connect(DB_FILE)
+    ctx_conn = db_connect()
     ctx_of = {}
     for i_, _, _, rj_ in an:
         j_ = json.loads(rj_)
@@ -1107,7 +1151,7 @@ def bot_cfg() -> dict:
 
 
 def blog(msg: str, level: str = "info"):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     conn.execute(
         "INSERT INTO bot_log (ts, level, msg) VALUES (?,?,?)",
         (int(time.time()), level, msg),
@@ -1147,15 +1191,17 @@ def queue_orders(conn, cfg: dict, signal_id: int, sym: str, e: dict, last_close:
     sell = e["side"] == "sell"
     if (sell and last_close >= sl) or (not sell and last_close <= sl):
         return f"price {last_close:.2f} is already beyond the stop {sl:.2f}, skipped"
-    first_tp = entry - min(tps) * risk if sell else entry + min(tps) * risk
-    if (sell and last_close <= first_tp) or (not sell and last_close >= first_tp):
-        return f"price {last_close:.2f} already reached the first target {first_tp:.2f}, skipped"
+    targets = [x for x in tps if x > 0]  # 0 = runner, no take-profit
+    if targets:
+        first_tp = entry - min(targets) * risk if sell else entry + min(targets) * risk
+        if (sell and last_close <= first_tp) or (not sell and last_close >= first_tp):
+            return f"price {last_close:.2f} already reached the first target {first_tp:.2f}, skipped"
     live = cfg["live"]
     if live and active_count(conn) + len(tps) > MAX_TRADES:
         return f"{active_count(conn)} trades already active, limit is {MAX_TRADES}, skipped"
     now = int(time.time())
     for r in tps:
-        tp = entry - r * risk if sell else entry + r * risk
+        tp = 0.0 if r == 0 else (entry - r * risk if sell else entry + r * risk)
         conn.execute(
             """INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -1179,7 +1225,7 @@ def queue_orders(conn, cfg: dict, signal_id: int, sym: str, e: dict, last_close:
     return (
         f"{len(tps)} orders {mode}: {e['side'].upper()} {cfg['lots'][sym]} lot, entry {entry:.2f}, SL {sl:.2f}, TP "
         + " / ".join(
-            f"{(entry - r * risk if sell else entry + r * risk):.2f} ({r:g}R)"
+            ("runner" if r == 0 else f"{(entry - r * risk if sell else entry + r * risk):.2f} ({r:g}R)")
             for r in tps
         )
     )
@@ -1190,7 +1236,7 @@ _last_note: dict[str, str] = {}
 
 
 def scan_symbol(sym: str, cfg: dict):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     try:
         scfg = sim_cfg()
         label = SYMBOLS[sym]["label"]
@@ -1265,7 +1311,7 @@ def scan_symbol(sym: str, cfg: dict):
 
 def housekeeping(cfg: dict):
     """Cancel orders the EA never picked up, and pending orders that waited longer than the simulator would."""
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     now = int(time.time())
     fill_s = int(float(sim_cfg()["sim_fill_bars"])) * 300
     for oid, st, sym, created in conn.execute(
@@ -1321,7 +1367,7 @@ def bot_startup():
 @app.get("/api/bot/status", dependencies=[Depends(require_auth)])
 def bot_status():
     cfg = bot_cfg()
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     conn.row_factory = sqlite3.Row
     orders = [
         dict(r)
@@ -1343,7 +1389,7 @@ def bot_status():
 
 @app.get("/api/bot/log", dependencies=[Depends(require_auth)])
 def bot_log(after: int = 0):
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     rows = conn.execute(
         "SELECT id, ts, level, msg FROM bot_log WHERE id > ? ORDER BY id DESC LIMIT 200",
         (after,),
@@ -1386,7 +1432,7 @@ def bot_stop():
     set_setting("bot_running", "0")
     now = int(time.time())
     with BOT_LOCK:
-        conn = sqlite3.connect(DB_FILE)
+        conn = db_connect()
         n_q = conn.execute(
             "UPDATE bot_orders SET status='cancelled', note='bot stopped before the order was sent', updated_at=? WHERE status IN ('queued')",
             (now,),
@@ -1418,9 +1464,9 @@ class BotCfg(BaseModel):
 
 @app.post("/api/bot/config", dependencies=[Depends(require_auth)])
 def bot_set_config(c: BotCfg):
-    if not 1 <= len(c.tps) <= MAX_TRADES or any(not 0.1 <= x <= 20 for x in c.tps):
+    if not 1 <= len(c.tps) <= MAX_TRADES or any(not (x == 0 or 0.1 <= x <= 20) for x in c.tps):
         raise HTTPException(
-            422, f"Give 1 to {MAX_TRADES} take-profit levels between 0.1R and 20R"
+            422, f"Give 1 to {MAX_TRADES} take-profit levels between 0.1R and 20R (0 = a runner with no target)"
         )
     if any(s not in SYMBOLS for s in c.symbols):
         raise HTTPException(422, "Unknown symbol")
@@ -1431,7 +1477,7 @@ def bot_set_config(c: BotCfg):
     if c.live and not now["live"] and not c.confirm_live:
         raise HTTPException(422, "Turning on live trading needs confirmation")
     set_setting("bot_live", "1" if c.live else "0")
-    set_setting("bot_tps", ",".join(f"{x:g}" for x in sorted(c.tps)))
+    set_setting("bot_tps", ",".join(f"{x:g}" for x in sorted(c.tps, key=lambda x: (x == 0, x))))  # runners last
     set_setting("bot_symbols", ",".join(c.symbols))
     for s, lot in c.lots.items():
         set_setting(f"bot_lot_{s}", f"{lot:g}")
@@ -1467,7 +1513,7 @@ def _oid(comment: str) -> int | None:
 @app.post("/api/bot/heartbeat", response_class=PlainTextResponse)
 def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
     """Called by the EA every few seconds. Reports the account and the orders it holds; the reply is the list of
-    commands for it: PLACE;id;symbol;side;volume;entry;sl;tp;market(1/0)  and  CANCEL;id;ticket
+    commands for it: PLACE;id;symbol;side;volume;entry;sl;tp;market(1/0);be_dist;trail_start_dist;trail_dist  and  CANCEL;id;ticket
     """
     if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
@@ -1495,101 +1541,112 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
                 f"({acc.get('mode', '?')}), EA {h.version}",
                 "signal",
             )
-        conn = sqlite3.connect(DB_FILE)
-        logs: list = []
+        conn = db_connect()
+        try:
+            logs: list = []
 
-        def L(
-            m, lv="info"
-        ):  # logged after the connection closes (a second writer would hit "database is locked")
-            logs.append((m, lv))
+            def L(
+                m, lv="info"
+            ):  # logged after the connection closes (a second writer would hit "database is locked")
+                logs.append((m, lv))
 
-        conn.row_factory = sqlite3.Row
-        # what the broker really holds
-        for p in h.positions:
-            oid = _oid(p.get("comment", ""))
-            if oid:
-                conn.execute(
-                    "UPDATE bot_orders SET status='open', ticket=?, open_price=?, profit=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','open','cancel_req')",
-                    (p.get("ticket"), p.get("price_open"), p.get("profit"), now, oid),
-                )
-        for p in h.pendings:
-            oid = _oid(p.get("comment", ""))
-            if oid:
-                conn.execute(
-                    "UPDATE bot_orders SET status=CASE WHEN status='cancel_req' THEN 'cancel_req' ELSE 'pending' END, ticket=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','cancel_req')",
-                    (p.get("ticket"), now, oid),
-                )
-        for c in h.closed:
-            oid = _oid(c.get("comment", ""))
-            if not oid:
-                continue
-            o = conn.execute("SELECT * FROM bot_orders WHERE id=?", (oid,)).fetchone()
-            if o and o["status"] != "closed":
-                risk = abs(o["entry"] - o["sl"]) or 1
-                op = c.get("price_open") or o["open_price"] or o["entry"]
-                r = (
-                    (c["price_close"] - op)
-                    if o["side"] == "buy"
-                    else (op - c["price_close"])
-                ) / risk
-                conn.execute(
-                    "UPDATE bot_orders SET status='closed', close_price=?, profit=?, r=?, updated_at=? WHERE id=?",
-                    (c.get("price_close"), c.get("profit"), round(r, 2), now, oid),
-                )
-                L(
-                    f"Order #{oid} {o['symbol']} {o['side'].upper()} closed at {c['price_close']}: {r:+.2f}R, {c.get('profit', 0):+.2f} {h.account.get('currency', '')}",
-                    "win" if r > 0 else "loss",
-                )
-        for f in h.failed:
-            oid = _oid(f"GS#{f.get('id')}")
-            if oid:
-                conn.execute(
-                    "UPDATE bot_orders SET status='failed', note=?, updated_at=? WHERE id=? AND status IN ('queued','sent')",
-                    (str(f.get("reason", ""))[:200], now, oid),
-                )
-                L(f"Order #{oid} failed in MT5: {f.get('reason')}", "error")
-        # orders the EA no longer holds: a cancelled/expired pending, or a sent order that never appeared
-        held = {_oid(x.get("comment", "")) for x in h.positions + h.pendings + h.closed}
-        for o in conn.execute(
-            "SELECT * FROM bot_orders WHERE symbol=? AND status IN ('sent','pending','cancel_req','open')",
-            (h.symbol,),
-        ).fetchall():
-            if o["id"] in held or now - o["updated_at"] < 60:
-                continue
-            if o["status"] == "open":
-                continue  # closed deals arrive in `closed`; keep it open until they do
-            conn.execute(
-                "UPDATE bot_orders SET status='cancelled', updated_at=?, note=COALESCE(note,'') || ' (gone from MT5)' WHERE id=?",
-                (now, o["id"]),
-            )
-        conn.commit()
-        # commands
-        lines = []
-        for o in conn.execute(
-            "SELECT * FROM bot_orders WHERE symbol=? AND status='cancel_req'",
-            (h.symbol,),
-        ).fetchall():
-            if o["ticket"]:
-                lines.append(f"CANCEL;{o['id']};{o['ticket']}")
-        if cfg["running"] and cfg["live"]:
-            if h.orders_enabled and h.algo:
-                for o in conn.execute(
-                    "SELECT * FROM bot_orders WHERE symbol=? AND status='queued' ORDER BY id",
-                    (h.symbol,),
-                ).fetchall():
-                    lines.append(
-                        f"PLACE;{o['id']};{o['symbol']};{o['side']};{o['volume']};{o['entry']};{o['sl']};{o['tp']};{1 if sim_cfg()['entry_mode'] == 'market' else 0}"
-                    )
+            conn.row_factory = sqlite3.Row
+            # what the broker really holds
+            for p in h.positions:
+                oid = _oid(p.get("comment", ""))
+                if oid:
+                    prev = conn.execute("SELECT sl, sl_now, side FROM bot_orders WHERE id=?", (oid,)).fetchone()
                     conn.execute(
-                        "UPDATE bot_orders SET status='sent', updated_at=? WHERE id=?",
-                        (now, o["id"]),
+                        "UPDATE bot_orders SET status='open', ticket=?, open_price=?, profit=?, sl_now=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','open','cancel_req')",
+                        (p.get("ticket"), p.get("price_open"), p.get("profit"), p.get("sl"), now, oid),
+                    )
+                    if prev and p.get("sl") and abs((p["sl"]) - (prev["sl_now"] or prev["sl"])) > 1e-6:
+                        L(f"Order #{oid} stop moved to {p['sl']:.2f}", "order")
+            for p in h.pendings:
+                oid = _oid(p.get("comment", ""))
+                if oid:
+                    conn.execute(
+                        "UPDATE bot_orders SET status=CASE WHEN status='cancel_req' THEN 'cancel_req' ELSE 'pending' END, ticket=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','cancel_req')",
+                        (p.get("ticket"), now, oid),
+                    )
+            for c in h.closed:
+                oid = _oid(c.get("comment", ""))
+                if not oid:
+                    continue
+                o = conn.execute("SELECT * FROM bot_orders WHERE id=?", (oid,)).fetchone()
+                if o and o["status"] != "closed":
+                    risk = abs(o["entry"] - o["sl"]) or 1
+                    op = c.get("price_open") or o["open_price"] or o["entry"]
+                    r = (
+                        (c["price_close"] - op)
+                        if o["side"] == "buy"
+                        else (op - c["price_close"])
+                    ) / risk
+                    conn.execute(
+                        "UPDATE bot_orders SET status='closed', close_price=?, profit=?, r=?, updated_at=? WHERE id=?",
+                        (c.get("price_close"), c.get("profit"), round(r, 2), now, oid),
                     )
                     L(
-                        f"Order #{o['id']} sent to MT5: {o['side'].upper()} {o['volume']} {o['symbol']} @ {o['entry']:.2f}, SL {o['sl']:.2f}, TP {o['tp']:.2f}",
-                        "order",
+                        f"Order #{oid} {o['symbol']} {o['side'].upper()} closed at {c['price_close']}: {r:+.2f}R, {c.get('profit', 0):+.2f} {h.account.get('currency', '')}",
+                        "win" if r > 0 else "loss",
                     )
-                conn.commit()
-        conn.close()
+            for f in h.failed:
+                oid = _oid(f"GS#{f.get('id')}")
+                if oid:
+                    conn.execute(
+                        "UPDATE bot_orders SET status='failed', note=?, updated_at=? WHERE id=? AND status IN ('queued','sent')",
+                        (str(f.get("reason", ""))[:200], now, oid),
+                    )
+                    L(f"Order #{oid} failed in MT5: {f.get('reason')}", "error")
+            # orders the EA no longer holds: a cancelled/expired pending, or a sent order that never appeared
+            held = {_oid(x.get("comment", "")) for x in h.positions + h.pendings + h.closed}
+            for o in conn.execute(
+                "SELECT * FROM bot_orders WHERE symbol=? AND status IN ('sent','pending','cancel_req','open')",
+                (h.symbol,),
+            ).fetchall():
+                if o["id"] in held or now - o["updated_at"] < 60:
+                    continue
+                if o["status"] == "open":
+                    continue  # closed deals arrive in `closed`; keep it open until they do
+                conn.execute(
+                    "UPDATE bot_orders SET status='cancelled', updated_at=?, note=COALESCE(note,'') || ' (gone from MT5)' WHERE id=?",
+                    (now, o["id"]),
+                )
+            conn.commit()
+            # commands
+            lines = []
+            for o in conn.execute(
+                "SELECT * FROM bot_orders WHERE symbol=? AND status='cancel_req'",
+                (h.symbol,),
+            ).fetchall():
+                if o["ticket"]:
+                    lines.append(f"CANCEL;{o['id']};{o['ticket']}")
+            if cfg["running"] and cfg["live"]:
+                if h.orders_enabled and h.algo:
+                    for o in conn.execute(
+                        "SELECT * FROM bot_orders WHERE symbol=? AND status='queued' ORDER BY id",
+                        (h.symbol,),
+                    ).fetchall():
+                        sc = sim_cfg()
+                        risk_ = abs(o["entry"] - o["sl"])
+                        mg = manage_args(sc)
+                        be_d, ts_d, tr_d = (
+                            round((mg[k] or 0) * risk_, 5) for k in ("be_r", "trail_start_r", "trail_r")
+                        )  # price distances, so the EA needs no knowledge of R
+                        lines.append(
+                            f"PLACE;{o['id']};{o['symbol']};{o['side']};{o['volume']};{o['entry']};{o['sl']};{o['tp']};{1 if sc['entry_mode'] == 'market' else 0};{be_d};{ts_d};{tr_d}"
+                        )
+                        conn.execute(
+                            "UPDATE bot_orders SET status='sent', updated_at=? WHERE id=?",
+                            (now, o["id"]),
+                        )
+                        L(
+                            f"Order #{o['id']} sent to MT5: {o['side'].upper()} {o['volume']} {o['symbol']} @ {o['entry']:.2f}, SL {o['sl']:.2f}, TP {'runner' if not o['tp'] else format(o['tp'], '.2f')}",
+                            "order",
+                        )
+                    conn.commit()
+        finally:
+            conn.close()
     for m, lv in logs:
         blog(m, lv)
     return "\n".join(lines)
@@ -1623,7 +1680,7 @@ def _dir_bytes(path: str) -> int:
 
 @app.get("/api/maintenance", dependencies=[Depends(require_auth)])
 def maintenance_preview():
-    conn = sqlite3.connect(DB_FILE)
+    conn = db_connect()
     page = conn.execute("PRAGMA page_size").fetchone()[0]
     free = conn.execute("PRAGMA freelist_count").fetchone()[0]
     log_rows = conn.execute("SELECT COUNT(*) FROM bot_log").fetchone()[0]
@@ -1663,7 +1720,7 @@ def maintenance_clean(c: CleanReq):
     if c.caches:
         done["caches"] = len(_CTX_CACHE) + len(_seen_bar) + len(_last_note)
         _CTX_CACHE.clear(); _seen_bar.clear(); _last_note.clear()  # rebuilt on demand; login lockouts are kept
-    conn = sqlite3.connect(DB_FILE, timeout=10)
+    conn = db_connect()
     try:
         if c.log:
             done["log_rows"] = conn.execute("DELETE FROM bot_log").rowcount
@@ -1697,3 +1754,18 @@ def maintenance_clean(c: CleanReq):
     if c.log:
         blog("Maintenance: log cleared")
     return done
+
+
+# ---------------------------------------------------------------- the built website (production)
+# `pnpm build` writes frontend/dist. When it exists the backend serves it, so one program and one address
+# (http://127.0.0.1:8000, or your Tailscale address) carry both the site and the API. This must stay the last route.
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def serve_site(path: str):
+    if path.startswith("api/") or not os.path.exists(_INDEX):
+        raise HTTPException(404, "Not found")
+    full = os.path.realpath(os.path.join(_DIST, path))
+    if full.startswith(os.path.realpath(_DIST) + os.sep) and os.path.isfile(full):
+        return FileResponse(full)
+    return FileResponse(_INDEX)  # a page route such as /app/dashboard: the React router handles it

@@ -24,14 +24,15 @@ export function metrics(res, upto) {
   const adv = Math.max(0, ...seg.map((b) => (sell ? b.high - res.entry : res.entry - b.low)));
   const price = exited ? res.exit_price : cur.close;
   m.risk = risk;
-  m.reward = Math.abs(res.tp - res.entry);
+  const tpRef = res.tp ?? (sell ? res.entry - 3 * risk : res.entry + 3 * risk); // a runner has no target: scale the bar to 3R
+  m.reward = Math.abs(tpRef - res.entry);
   m.price = price;
   m.r = exited ? res.r : ((sell ? res.entry - price : price - res.entry) / risk);
   m.mfe = Math.min(fav / risk, exited ? Math.max(res.r, m.reward / risk) : 99); // the exit candle's wick can run past the target
   m.mae = Math.min(adv / risk, exited ? 1 : 99); // ...or past the stop; a closed trade never lost more than 1R
   m.minutes = (end - res.fill_idx + 1) * 5;
   // 0 = stop, 1 = target (so progress always moves right when winning, for buys and sells alike)
-  const pos = (p) => (sell ? (res.sl - p) / (res.sl - res.tp) : (p - res.sl) / (res.tp - res.sl));
+  const pos = (p) => (sell ? (res.sl - p) / (res.sl - tpRef) : (p - res.sl) / (tpRef - res.sl));
   m.pos = Math.max(-0.04, Math.min(1.04, pos(price)));
   m.entryPos = pos(res.entry);
   return m;
@@ -52,6 +53,12 @@ export function story(res) {
   const head = `${side} filled at ${res.entry} ${when}.`;
   if (res.status === "open") return `${head} It is still open when the data ends, currently ${fav.toFixed(1)}R at best and ${adv.toFixed(1)}R at worst.`;
   const held = res.bars_held * 5;
+  if (res.legs?.length > 1 || res.manage?.be_r || res.manage?.trail_r) {
+    const parts = (res.legs ?? []).map((l) => `${l.runner ? "runner" : `${l.r_target}R target`} ${l.r > 0 ? "+" : ""}${l.r}R`).join(", ");
+    const be = res.sl_path?.length > 1 ? " The stop was moved after the trade went in profit." : " The stop never had to move.";
+    return `${head} Best price was ${fav.toFixed(1)}R in favour, worst ${adv.toFixed(1)}R against.${be} Orders ended: ${parts}. Together ${res.total_r > 0 ? "+" : ""}${res.total_r}R.`;
+  }
+  if (res.outcome === "Break-even") return `${head} The stop was moved to breakeven and price came back to it: closed at 0R.`;
   if (res.outcome === "Win")
     return `${head} Price went as far as ${adv.toFixed(1)}R against the trade, then reached the target ${res.tp} after ${held} min for +${res.r}R.`;
   return `${head} Price got ${fav.toFixed(1)}R in favour at best, then hit the stop ${res.sl} after ${held} min for ${res.r}R.`;
