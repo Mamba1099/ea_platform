@@ -909,6 +909,18 @@ def run_simulation(analysis_id: int):
             "tps": bot_cfg()["tps"],
         },
     )
+    if res["status"] not in ("closed", "no_fill"):
+        # a trade that is still running: show the candle that is forming right now (display only, the result
+        # above is decided on closed candles only, so a candle that has not finished can never close a trade)
+        now_b = int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600)
+        fr = conn.execute(
+            "SELECT time, open, high, low, close, spread FROM bars WHERE symbol=? AND timeframe='5' AND time>? AND time<=? ORDER BY time DESC LIMIT 1",
+            (sym, now_b - 300, now_b),
+        ).fetchone()
+        if fr:
+            nxt = res["bars"][-1]["idx"] + 1 if res.get("bars") else 0
+            res["forming"] = {**dict(fr), "idx": nxt, "forming": True}
+        res["as_of"] = int(time.time())
     if res["status"] in ("closed", "no_fill"):
         conn.execute(
             "INSERT OR IGNORE INTO trades (analysis_id, closed_at, outcome, r, result_json) VALUES (?,?,?,?,?)",

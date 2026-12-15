@@ -57,6 +57,21 @@ export default function SimulateScreen() {
     return () => { alive = false; };
   }, [simId]);
 
+  // A trade that is still running keeps itself current: new closed candles are pulled in every 10 s, and when you
+  // are watching the latest candle the view follows it, like a live chart. A closed trade never changes.
+  const running = !!res && !res.locked && res.status !== "closed" && res.status !== "no_fill";
+  const refresh = () => {
+    if (!simId || !running) return;
+    simulate(simId).then((r) => {
+      setRes((old) => {
+        const oldLast = old?.bars?.length ? old.bars[old.bars.length - 1].idx : 0;
+        setUpto((u) => (u >= oldLast ? (r.bars?.length ? r.bars[r.bars.length - 1].idx : u) : u));
+        return r;
+      });
+    }).catch(() => {});
+  };
+  useLive(refresh, 10000, running);
+
   const last = res?.bars?.length ? res.bars[res.bars.length - 1].idx : 0;
   const first = res?.bars?.length ? res.bars[0].idx : 0;
   const done = !!res && upto >= last;
@@ -83,6 +98,9 @@ export default function SimulateScreen() {
   }, [res, first, last]);
 
   const m = useMemo(() => metrics(res, upto), [res, upto]);
+  // the forming candle is drawn only when the replay is at the head (display only, it never decides the trade)
+  const chartBars = useMemo(() => (res?.forming ? [...res.bars, res.forming] : res?.bars), [res]);
+  const chartUpto = res?.forming && upto >= last ? res.forming.idx : upto;
   const events = useMemo(() => (res?.events ?? []).filter((e) => e.i <= upto), [res, upto]);
   const lines = useMemo(() => events.map((e) => ({ t: clock(e.t).slice(6), msg: e.msg })), [events]);
   const t0 = res?.events?.[0]?.t;
@@ -146,8 +164,9 @@ export default function SimulateScreen() {
         </div>
         {m?.filled
           ? <span className={`text-xs font-bold px-2 py-1 rounded-md ${m.r >= 0 ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"}`}>{sell ? "SELL" : "BUY"} {sgn(m.r)}R</span>
-          : <span className="hidden sm:block text-xs text-slate-500 truncate">{res.symbol} · scroll to zoom, drag to move · broker time · {sell ? "SELL" : "BUY"} limit {res.level}</span>}
+          : <span className="hidden sm:block text-xs text-slate-500 truncate">{res.symbol} · scroll to zoom, drag to move · broker time · {res.mode === "market" ? `${sell ? "SELL" : "BUY"} at market` : `${sell ? "SELL" : "BUY"} limit ${res.level}`}</span>}
         <div className="flex items-center gap-1">
+          {running && <span title="Following MT5: new candles are pulled in every 10 seconds" className="flex items-center gap-1 text-[11px] font-bold text-emerald-400 px-1.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />LIVE</span>}
           {res.structure && (
             <button onClick={() => setShowSt(!showSt)} title="Show market structure (swings, BOS, MSS)"
               className={`px-2.5 py-1 rounded text-xs font-semibold ${showSt ? "bg-fuchsia-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>Structure</button>
@@ -158,7 +177,7 @@ export default function SimulateScreen() {
         </div>
       </div>
       <div className={fs ? "flex-1 min-h-0" : "h-[58dvh] min-h-[360px] md:h-[68dvh] md:min-h-[480px]"}>
-        <CandleChart bars={res.bars} upto={upto} tf={tf} trade={trade} structure={showSt ? res.structure : null} focus={{ idx: 0, key: `${simId}-${res.analysis_id}` }} trackHead />
+        <CandleChart bars={chartBars} upto={chartUpto} tf={tf} trade={trade} structure={showSt ? res.structure : null} focus={{ idx: 0, key: `${simId}-${res.analysis_id}` }} trackHead />
       </div>
       {controls}
       {fs && <Terminal lines={lines} className="h-28 !rounded-none !border-0 !border-t" />}
