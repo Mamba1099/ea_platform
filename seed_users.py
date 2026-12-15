@@ -21,9 +21,9 @@ from main import DB_FILE, _hash, init_db  # importing main also creates the tabl
 
 
 def upsert(username: str, password: str) -> str:
-    if not username.strip() or len(password) < 6:
+    if not username.strip() or len(password) < 8:
         raise SystemExit(
-            f"Skipped '{username}': username required and password must be 6+ characters"
+            f"Skipped '{username}': username required and password must be 8+ characters"
         )
     salt = secrets.token_hex(16)
     conn = sqlite3.connect(DB_FILE)

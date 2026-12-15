@@ -29,7 +29,7 @@ ENTRY RULE (the strategy, evaluated candle by candle with no look-ahead):
 
 from __future__ import annotations
 
-ENTRY_RULES = {"retrace": 0.3, "wick": 2.0, "buffer": 0.2, "rr": 2.0}
+ENTRY_RULES = {"retrace": 0.3, "wick": 2.0, "buffer": 0.2, "rr": 2.0, "floor": 0.0}
 
 # A hole in the candle history longer than this (weekend closures excepted) is MISSING DATA, not a market
 # move. Structure must restart after it: swings, breaks and trends cannot be carried across missing candles.
@@ -44,8 +44,12 @@ def is_gap(t0: int, t1: int, crypto: bool = False) -> bool:
         return True
     from datetime import datetime, timezone
 
-    a, b = datetime.fromtimestamp(t0, timezone.utc), datetime.fromtimestamp(t1, timezone.utc)
-    weekend = a.weekday() == 4 and b.weekday() in (6, 0) and d <= 75 * 3600  # Fri close -> Sun/Mon open
+    a, b = datetime.fromtimestamp(t0, timezone.utc), datetime.fromtimestamp(
+        t1, timezone.utc
+    )
+    weekend = (
+        a.weekday() == 4 and b.weekday() in (6, 0) and d <= 75 * 3600
+    )  # Fri close -> Sun/Mon open
     return not weekend
 
 
@@ -66,7 +70,14 @@ def aggregate(bars: list[dict], tf_min: int, keep_tail: bool = False) -> list[di
             o["close"] = b["close"]
             o["_last"] = b["time"]
         else:
-            out.append({**{x: b[x] for x in ("open", "high", "low", "close")}, "time": k, "_first": b["time"], "_last": b["time"]})
+            out.append(
+                {
+                    **{x: b[x] for x in ("open", "high", "low", "close")},
+                    "time": k,
+                    "_first": b["time"],
+                    "_last": b["time"],
+                }
+            )
     if out and out[0]["_first"] > out[0]["time"]:
         out.pop(0)
     if out and not keep_tail and out[-1]["_last"] < out[-1]["time"] + span - 300:
@@ -82,8 +93,12 @@ def _swing_at(bars: list[dict], p: int, n: int):
     hi, lo = bars[p]["high"], bars[p]["low"]
     left = range(p - n, p)
     right = range(p + 1, p + n + 1)
-    is_h = all(hi > bars[k]["high"] for k in left) and all(hi >= bars[k]["high"] for k in right)
-    is_l = all(lo < bars[k]["low"] for k in left) and all(lo <= bars[k]["low"] for k in right)
+    is_h = all(hi > bars[k]["high"] for k in left) and all(
+        hi >= bars[k]["high"] for k in right
+    )
+    is_l = all(lo < bars[k]["low"] for k in left) and all(
+        lo <= bars[k]["low"] for k in right
+    )
     return ("H" if is_h else None), ("L" if is_l else None)
 
 
@@ -92,11 +107,19 @@ def _atr(bars: list[dict], j: int, n: int = 14) -> float:
     trs = []
     for k in range(max(1, j - n), j):
         b, p = bars[k], bars[k - 1]
-        trs.append(max(b["high"] - b["low"], abs(b["high"] - p["close"]), abs(b["low"] - p["close"])))
+        trs.append(
+            max(
+                b["high"] - b["low"],
+                abs(b["high"] - p["close"]),
+                abs(b["low"] - p["close"]),
+            )
+        )
     return sum(trs) / len(trs) if trs else 0.0
 
 
-def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: bool = False) -> dict:
+def analyze(
+    bars: list[dict], n: int = 3, rules: dict | None = None, crypto: bool = False
+) -> dict:
     R = {**ENTRY_RULES, **(rules or {})}
     entries: list[dict] = []
     used: set = set()
@@ -107,12 +130,22 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
     last_h: dict | None = None  # latest confirmed swing high
     last_l: dict | None = None
     shift: dict | None = None  # latest MSS and whether an HL/LH confirmed it
-    brk = [False] + [is_gap(bars[k - 1]["time"], bars[k]["time"], crypto) for k in range(1, len(bars))]
+    brk = [False] + [
+        is_gap(bars[k - 1]["time"], bars[k]["time"], crypto)
+        for k in range(1, len(bars))
+    ]
     gaps: list[dict] = []
     base_i = 0  # first candle after the latest data gap; nothing before it is trusted
 
     def event(kind, direction, j, level, origin_i=None, level_t=None):
-        e = {"kind": kind, "dir": direction, "i": j, "t": bars[j]["time"], "level": level, "level_t": level_t}
+        e = {
+            "kind": kind,
+            "dir": direction,
+            "i": j,
+            "t": bars[j]["time"],
+            "level": level,
+            "level_t": level_t,
+        }
         if origin_i is not None:
             e["origin_i"] = origin_i
             e["origin_t"] = bars[origin_i]["time"]
@@ -138,7 +171,11 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
         seg = range(max(protected["i"], 0), j)
         if not seg:
             return
-        leg_i = min(seg, key=lambda k: bars[k]["low"]) if down else max(seg, key=lambda k: bars[k]["high"])
+        leg_i = (
+            min(seg, key=lambda k: bars[k]["low"])
+            if down
+            else max(seg, key=lambda k: bars[k]["high"])
+        )
         leg = bars[leg_i]["low"] if down else bars[leg_i]["high"]
         span = (P - leg) if down else (leg - P)
         if span <= 0:
@@ -151,7 +188,12 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
             depth = (leg - b["low"]) / span
             wick = min(b["open"], b["close"]) - b["low"]
             ok = b["low"] > P and b["close"] >= b["low"] + 0.5 * rng
-        if not (ok and depth >= R["retrace"] and wick >= 0.5 * rng and wick >= R["wick"] * body):
+        if not (
+            ok
+            and depth >= R["retrace"]
+            and wick >= 0.5 * rng
+            and wick >= R["wick"] * body
+        ):
             return
         key = (protected["i"], leg_i)
         if key in used:
@@ -160,18 +202,40 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
         atr = _atr(bars, j)
         entry = b["close"]
         sl = b["high"] + R["buffer"] * atr if down else b["low"] - R["buffer"] * atr
+        if R.get(
+            "floor"
+        ):  # never risk less than floor x ATR: a tiny rejection candle gives a noise-sized stop
+            d = max(abs(sl - entry), R["floor"] * atr)
+            sl = entry + d if down else entry - d
         risk = abs(sl - entry)
         if risk <= 0:
             return
-        shift_entry = bool(shift and shift["dir"] == ("down" if down else "up") and not shift["confirmed"] and not shift["failed"])
-        entries.append({
-            "i": j, "t": b["time"], "dir": "Reversal Down" if down else "Reversal Up",
-            "side": "sell" if down else "buy",
-            "type": "shift" if shift_entry else "continuation",
-            "entry": entry, "sl": sl, "tp": entry - R["rr"] * risk if down else entry + R["rr"] * risk,
-            "risk": risk, "rr": R["rr"], "leg_extreme": leg, "protected": P, "depth": round(depth, 2),
-            "result": "open", "exit_i": None, "r": None,
-        })
+        shift_entry = bool(
+            shift
+            and shift["dir"] == ("down" if down else "up")
+            and not shift["confirmed"]
+            and not shift["failed"]
+        )
+        entries.append(
+            {
+                "i": j,
+                "t": b["time"],
+                "dir": "Reversal Down" if down else "Reversal Up",
+                "side": "sell" if down else "buy",
+                "type": "shift" if shift_entry else "continuation",
+                "entry": entry,
+                "sl": sl,
+                "tp": entry - R["rr"] * risk if down else entry + R["rr"] * risk,
+                "risk": risk,
+                "rr": R["rr"],
+                "leg_extreme": leg,
+                "protected": P,
+                "depth": round(depth, 2),
+                "result": "open",
+                "exit_i": None,
+                "r": None,
+            }
+        )
 
     for j in range(len(bars)):
         if brk[j]:  # missing data: restart the structure from here
@@ -180,47 +244,111 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
             base_i = j
         check_entry(j)
         p = j - n
-        if p >= n and not any(brk[p - n + 1 : p + n + 1]):  # a pivot whose window spans a gap is not real
+        if p >= n and not any(
+            brk[p - n + 1 : p + n + 1]
+        ):  # a pivot whose window spans a gap is not real
             h, l = _swing_at(bars, p, n)
             if h:
-                prev = next((s for s in reversed(swings) if s["kind"] == "H" and s["i"] >= base_i), None)
-                label = "H" if prev is None else ("HH" if bars[p]["high"] > prev["price"] else "LH")
+                prev = next(
+                    (
+                        s
+                        for s in reversed(swings)
+                        if s["kind"] == "H" and s["i"] >= base_i
+                    ),
+                    None,
+                )
+                label = (
+                    "H"
+                    if prev is None
+                    else ("HH" if bars[p]["high"] > prev["price"] else "LH")
+                )
                 # valid LH: a bearish BOS/MSS happened after the previous swing high and before this one
                 since = prev["i"] if prev else base_i - 1
                 broke = any(
-                    e["dir"] == "down" and since < e["i"] < p and e["kind"] in ("BOS", "MSS")
+                    e["dir"] == "down"
+                    and since < e["i"] < p
+                    and e["kind"] in ("BOS", "MSS")
                     for e in events
                 )
                 bull_broke = any(
-                    e["dir"] == "up" and since < e["i"] <= p and e["kind"] in ("BOS", "MSS")
+                    e["dir"] == "up"
+                    and since < e["i"] <= p
+                    and e["kind"] in ("BOS", "MSS")
                     for e in events
                 )
-                s = {"kind": "H", "label": label, "price": bars[p]["high"], "i": p,
-                     "t": bars[p]["time"], "confirmed_i": j,
-                     "valid": (broke if label == "LH" else bull_broke) if label != "H" else None}
+                s = {
+                    "kind": "H",
+                    "label": label,
+                    "price": bars[p]["high"],
+                    "i": p,
+                    "t": bars[p]["time"],
+                    "confirmed_i": j,
+                    "valid": (
+                        (broke if label == "LH" else bull_broke)
+                        if label != "H"
+                        else None
+                    ),
+                }
                 swings.append(s)
                 last_h = s
-                if label == "LH" and s["valid"] and shift and shift["dir"] == "down" and not shift["confirmed"]:
+                if (
+                    label == "LH"
+                    and s["valid"]
+                    and shift
+                    and shift["dir"] == "down"
+                    and not shift["confirmed"]
+                ):
                     shift["confirmed"] = True  # MSS down followed by a valid lower high
                     shift["confirmed_t"] = s["t"]
             if l:
-                prev = next((s for s in reversed(swings) if s["kind"] == "L" and s["i"] >= base_i), None)
-                label = "L" if prev is None else ("LL" if bars[p]["low"] < prev["price"] else "HL")
+                prev = next(
+                    (
+                        s
+                        for s in reversed(swings)
+                        if s["kind"] == "L" and s["i"] >= base_i
+                    ),
+                    None,
+                )
+                label = (
+                    "L"
+                    if prev is None
+                    else ("LL" if bars[p]["low"] < prev["price"] else "HL")
+                )
                 since = prev["i"] if prev else base_i - 1
                 bull_broke = any(
-                    e["dir"] == "up" and since < e["i"] < p and e["kind"] in ("BOS", "MSS")
+                    e["dir"] == "up"
+                    and since < e["i"] < p
+                    and e["kind"] in ("BOS", "MSS")
                     for e in events
                 )
                 bear_broke = any(
-                    e["dir"] == "down" and since < e["i"] <= p and e["kind"] in ("BOS", "MSS")
+                    e["dir"] == "down"
+                    and since < e["i"] <= p
+                    and e["kind"] in ("BOS", "MSS")
                     for e in events
                 )
-                s = {"kind": "L", "label": label, "price": bars[p]["low"], "i": p,
-                     "t": bars[p]["time"], "confirmed_i": j,
-                     "valid": (bull_broke if label == "HL" else bear_broke) if label != "L" else None}
+                s = {
+                    "kind": "L",
+                    "label": label,
+                    "price": bars[p]["low"],
+                    "i": p,
+                    "t": bars[p]["time"],
+                    "confirmed_i": j,
+                    "valid": (
+                        (bull_broke if label == "HL" else bear_broke)
+                        if label != "L"
+                        else None
+                    ),
+                }
                 swings.append(s)
                 last_l = s
-                if label == "HL" and s["valid"] and shift and shift["dir"] == "up" and not shift["confirmed"]:
+                if (
+                    label == "HL"
+                    and s["valid"]
+                    and shift
+                    and shift["dir"] == "up"
+                    and not shift["confirmed"]
+                ):
                     shift["confirmed"] = True  # MSS up followed by a valid higher low
                     shift["confirmed_t"] = s["t"]
 
@@ -232,8 +360,14 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
             event("MSS", "up", j, protected["price"], oi, protected["t"])
             trend = "up"
             protected = {"price": olow, "i": oi, "t": bars[oi]["time"]}
-            shift = {"dir": "up", "t": bars[j]["time"], "level": events[-1]["level"],
-                     "origin": olow, "confirmed": False, "failed": False}
+            shift = {
+                "dir": "up",
+                "t": bars[j]["time"],
+                "level": events[-1]["level"],
+                "origin": olow,
+                "confirmed": False,
+                "failed": False,
+            }
             if last_h:
                 last_h = {**last_h, "crossed": True}
             continue
@@ -242,20 +376,36 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
             event("MSS", "down", j, protected["price"], oi, protected["t"])
             trend = "down"
             protected = {"price": ohigh, "i": oi, "t": bars[oi]["time"]}
-            shift = {"dir": "down", "t": bars[j]["time"], "level": events[-1]["level"],
-                     "origin": ohigh, "confirmed": False, "failed": False}
+            shift = {
+                "dir": "down",
+                "t": bars[j]["time"],
+                "level": events[-1]["level"],
+                "origin": ohigh,
+                "confirmed": False,
+                "failed": False,
+            }
             if last_l:
                 last_l = {**last_l, "crossed": True}
             continue
 
         # continuation BOS (or the first break that defines a trend)
-        if trend in ("down", None) and last_l and not last_l.get("crossed") and c < last_l["price"]:
+        if (
+            trend in ("down", None)
+            and last_l
+            and not last_l.get("crossed")
+            and c < last_l["price"]
+        ):
             oi, ohigh = window(last_l["i"], j, "high", max)
             event("BOS", "down", j, last_l["price"], oi, last_l["t"])
             last_l["crossed"] = True
             trend = "down"
             protected = {"price": ohigh, "i": oi, "t": bars[oi]["time"]}
-        elif trend in ("up", None) and last_h and not last_h.get("crossed") and c > last_h["price"]:
+        elif (
+            trend in ("up", None)
+            and last_h
+            and not last_h.get("crossed")
+            and c > last_h["price"]
+        ):
             oi, olow = window(last_h["i"], j, "low", min)
             event("BOS", "up", j, last_h["price"], oi, last_h["t"])
             last_h["crossed"] = True
@@ -266,10 +416,16 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
         # a pending shift fails if price closes back through its origin before an HL/LH forms
         if bars:
             c = bars[-1]["close"]
-            if (shift["dir"] == "up" and c < shift["origin"]) or (shift["dir"] == "down" and c > shift["origin"]):
+            if (shift["dir"] == "up" and c < shift["origin"]) or (
+                shift["dir"] == "down" and c > shift["origin"]
+            ):
                 shift["failed"] = True
 
-    for e in entries:  # score each entry on the candles after it (stop checked before target)
+    for (
+        e
+    ) in (
+        entries
+    ):  # score each entry on the candles after it (stop checked before target)
         sell = e["side"] == "sell"
         for k in range(e["i"] + 1, len(bars)):
             if brk[k]:  # candles are missing here: the outcome cannot be known
@@ -286,15 +442,28 @@ def analyze(bars: list[dict], n: int = 3, rules: dict | None = None, crypto: boo
     if trend and protected and bars:
         seg = range(max(protected["i"], 0), len(bars))
         down_ = trend == "down"
-        li = min(seg, key=lambda k: bars[k]["low"]) if down_ else max(seg, key=lambda k: bars[k]["high"])
+        li = (
+            min(seg, key=lambda k: bars[k]["low"])
+            if down_
+            else max(seg, key=lambda k: bars[k]["high"])
+        )
         ext = bars[li]["low"] if down_ else bars[li]["high"]
         sp = (protected["price"] - ext) if down_ else (ext - protected["price"])
         c_ = bars[-1]["close"]
         cur = None if sp <= 0 else ((c_ - ext) / sp if down_ else (ext - c_) / sp)
-        leg_info = {"extreme": ext, "extreme_t": bars[li]["time"], "span": sp, "retrace": round(cur, 2) if cur is not None else None}
+        leg_info = {
+            "extreme": ext,
+            "extreme_t": bars[li]["time"],
+            "span": sp,
+            "retrace": round(cur, 2) if cur is not None else None,
+        }
 
     state = {"up": "bullish", "down": "bearish"}.get(trend or "", "none")
-    if shift and shift["dir"] == ("up" if trend == "up" else "down") and not shift["failed"]:
+    if (
+        shift
+        and shift["dir"] == ("up" if trend == "up" else "down")
+        and not shift["failed"]
+    ):
         phase = "shift_confirmed" if shift["confirmed"] else "shift_pending"
     else:
         phase = "trend" if trend else "none"
@@ -332,63 +501,105 @@ def report(st: dict, tf: int, htf: dict | None = None) -> dict:
     if bias == "none":
         return {
             "headline": f"No clear structure on {name} yet",
-            "points": ["Price has not yet closed beyond a confirmed swing high or low."],
+            "points": [
+                "Price has not yet closed beyond a confirmed swing high or low."
+            ],
             "entry_status": "No entry: there is no structure to trade.",
             "active": None,
         }
     word = "bullish" if bull else "bearish"
     if phase == "shift_pending":
         shead = f"{name} structure has just shifted {word}"
-        pts.append(f"Market structure shift: price closed {'above the protected high' if bull else 'below the protected low'}, "
-                   f"ending the {'down' if bull else 'up'}trend. Waiting for a valid {'higher low' if bull else 'lower high'} to confirm it.")
+        pts.append(
+            f"Market structure shift: price closed {'above the protected high' if bull else 'below the protected low'}, "
+            f"ending the {'down' if bull else 'up'}trend. Waiting for a valid {'higher low' if bull else 'lower high'} to confirm it."
+        )
     elif phase == "shift_confirmed":
         shead = f"{name} shift to {word} structure is confirmed"
-        pts.append(f"The market shifted {word} and has since printed a valid {'higher low' if bull else 'lower high'}.")
+        pts.append(
+            f"The market shifted {word} and has since printed a valid {'higher low' if bull else 'lower high'}."
+        )
     else:
         shead = f"{name} is in a {word} trend"
-        pts.append(f"Price is making {'higher highs and higher lows' if bull else 'lower highs and lower lows'}.")
+        pts.append(
+            f"Price is making {'higher highs and higher lows' if bull else 'lower highs and lower lows'}."
+        )
     ev = st["events"][-1] if st["events"] else None
     if ev:
-        pts.append(f"Last close-break: {ev['kind']} {ev['dir']} through {ev['level']:.2f} at {_hm(ev['t'])}.")
+        pts.append(
+            f"Last close-break: {ev['kind']} {ev['dir']} through {ev['level']:.2f} at {_hm(ev['t'])}."
+        )
     seq = [x for x in st["swings"] if len(x["label"]) == 2][-4:]
     if seq:
-        pts.append("Recent swings: " + " → ".join(f"{x['label']} {x['price']:.2f}" + ("" if x["valid"] is not False else " (unconfirmed)") for x in seq) + ".")
+        pts.append(
+            "Recent swings: "
+            + " → ".join(
+                f"{x['label']} {x['price']:.2f}"
+                + ("" if x["valid"] is not False else " (unconfirmed)")
+                for x in seq
+            )
+            + "."
+        )
     pr = st["protected"]
     if pr:
-        pts.append(f"Protected {'low' if bull else 'high'}: {pr['price']:.2f}. A close {'below' if bull else 'above'} it would be a "
-                   f"structure shift back to {'bearish' if bull else 'bullish'}.")
+        pts.append(
+            f"Protected {'low' if bull else 'high'}: {pr['price']:.2f}. A close {'below' if bull else 'above'} it would be a "
+            f"structure shift back to {'bearish' if bull else 'bullish'}."
+        )
     lg = st["leg"]
     if lg and lg["retrace"] is not None:
-        pts.append(f"The last leg {'high' if bull else 'low'} is {lg['extreme']:.2f}. Price has pulled back {max(lg['retrace'], 0) * 100:.0f}% of that leg "
-                   f"(an entry needs at least {ENTRY_RULES['retrace'] * 100:.0f}%).")
+        pts.append(
+            f"The last leg {'high' if bull else 'low'} is {lg['extreme']:.2f}. Price has pulled back {max(lg['retrace'], 0) * 100:.0f}% of that leg "
+            f"(an entry needs at least {ENTRY_RULES['retrace'] * 100:.0f}%)."
+        )
     if htf:
-        words = {"trend": "trend", "shift_pending": "just shifted", "shift_confirmed": "shift confirmed", "none": ""}
-        bits = [f"{k} {v['bias']}" + (f" ({words.get(v['phase'], '')})" if words.get(v["phase"]) else "") for k, v in htf.items() if v and v["bias"] != "none"]
+        words = {
+            "trend": "trend",
+            "shift_pending": "just shifted",
+            "shift_confirmed": "shift confirmed",
+            "none": "",
+        }
+        bits = [
+            f"{k} {v['bias']}"
+            + (f" ({words.get(v['phase'], '')})" if words.get(v["phase"]) else "")
+            for k, v in htf.items()
+            if v and v["bias"] != "none"
+        ]
         if bits:
             pts.append("Timeframes: " + ", ".join(bits) + ".")
         biases = {v["bias"] for v in htf.values() if v and v["bias"] != "none"}
         if len(biases) > 1:
-            pts.append("The timeframes disagree, so a trade on one of them is fighting another. Prefer entries that agree with the highest timeframe.")
+            pts.append(
+                "The timeframes disagree, so a trade on one of them is fighting another. Prefer entries that agree with the highest timeframe."
+            )
     if st.get("gaps"):
         g = st["gaps"][-1]
-        pts.append(f"MT5 data is missing between {_hm(g['from_t'])} and {_hm(g['t'])}. Structure is built only from the candles after that gap.")
+        pts.append(
+            f"MT5 data is missing between {_hm(g['from_t'])} and {_hm(g['t'])}. Structure is built only from the candles after that gap."
+        )
     es = st["entries"]
     active = None
     n_bars = st["bars"]
     if es and es[-1]["i"] >= n_bars - 2 and es[-1]["result"] == "open":
         active = len(es) - 1
         e = es[-1]
-        status = (f"ENTRY FOUND: {e['side'].upper()} at {e['entry']:.2f}, stop {e['sl']:.2f}, target {e['tp']:.2f} "
-                  f"({'shift entry' if e['type'] == 'shift' else 'trend continuation'}, rejection candle {_hm(e['t'])}).")
+        status = (
+            f"ENTRY FOUND: {e['side'].upper()} at {e['entry']:.2f}, stop {e['sl']:.2f}, target {e['tp']:.2f} "
+            f"({'shift entry' if e['type'] == 'shift' else 'trend continuation'}, rejection candle {_hm(e['t'])})."
+        )
         tag = (e.get("context") or {}).get("htf_tag")
         if tag in ("against", "mixed"):
             status += f" Caution: {'against' if tag == 'against' else 'only partly with'} the higher timeframe."
         elif tag == "with":
             status += " With the higher timeframe."
     else:
-        status = (f"No entry right now. Waiting for a {'bullish' if bull else 'bearish'} rejection candle on a "
-                  f"pullback that holds {'above' if bull else 'below'} the protected {'low' if bull else 'high'}.")
+        status = (
+            f"No entry right now. Waiting for a {'bullish' if bull else 'bearish'} rejection candle on a "
+            f"pullback that holds {'above' if bull else 'below'} the protected {'low' if bull else 'high'}."
+        )
         if es:
             e = es[-1]
-            pts.append(f"Last mapped entry: {e['side']} at {e['entry']:.2f} on {_hm(e['t'])} ({e['result']}).")
+            pts.append(
+                f"Last mapped entry: {e['side']} at {e['entry']:.2f} on {_hm(e['t'])} ({e['result']})."
+            )
     return {"headline": shead, "points": pts, "entry_status": status, "active": active}

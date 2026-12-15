@@ -37,6 +37,7 @@ export default function SettingsScreen() {
         sim_rr: Number(sim.sim_rr), broker_offset_h: Number(sim.broker_offset_h), sim_fill_bars: Math.round(Number(sim.sim_fill_bars)),
         struct_tf: Number(sim.struct_tf), struct_swing: Math.round(Number(sim.struct_swing)),
         entry_retrace: Number(sim.entry_retrace), entry_wick: Number(sim.entry_wick), entry_buffer: Number(sim.entry_buffer),
+        entry_floor: Number(sim.entry_floor), entry_mode: sim.entry_mode,
       });
       setMsg("Saved. Applies to trades not yet closed.");
     } catch (e) { setMsg(e.message); }
@@ -65,7 +66,7 @@ export default function SettingsScreen() {
         </Card>
 
         <Card icon={Key} tone="text-blue-400" title="MT5 Sync API Key">
-          <p className="text-xs text-slate-400">The EA authenticates with the key set in <code>main.py</code> (API_KEY). Key generation isn't built yet.</p>
+          <p className="text-xs text-slate-400">The EA authenticates with <code>EA_API_KEY</code> from the <code>.env</code> file next to <code>main.py</code>. Paste it into the EA's <code>API_Key</code> input. It is never shown here.</p>
         </Card>
 
         <Card icon={SlidersHorizontal} tone="text-amber-400" title="Strategy & simulation">
@@ -74,6 +75,7 @@ export default function SettingsScreen() {
               {[
                 ["sim_rr", "Take profit (R multiple of the stop distance)"],
                 ["entry_buffer", "Stop buffer beyond the rejection candle (x ATR14)"],
+                ["entry_floor", "Minimum stop distance (x ATR14, 0 = off). Stops tighter than this are widened"],
                 ["entry_retrace", "Min pullback of the last leg before an entry (0 to 1)"],
                 ["entry_wick", "Min rejection wick as a multiple of the candle body"],
                 ["sim_fill_bars", "Limit order expires after (M5 bars)"],
@@ -83,6 +85,12 @@ export default function SettingsScreen() {
                   <input type="number" step="0.1" value={sim[k]} onChange={(e) => setSim({ ...sim, [k]: e.target.value })} className={`${input} mt-1`} />
                 </label>
               ))}
+              <label className="block text-xs text-slate-400">Entry model (Simulate and the bot)
+                <select value={sim.entry_mode} onChange={(e) => setSim({ ...sim, entry_mode: e.target.value })} className={`${input} mt-1`}>
+                  <option value="market">Market: enter at the next candle open</option>
+                  <option value="limit">Limit: wait for price to return to the entry</option>
+                </select>
+              </label>
               <label className="block text-xs text-slate-400">Market structure timeframe
                 <select value={sim.struct_tf} onChange={(e) => setSim({ ...sim, struct_tf: e.target.value })} className={`${input} mt-1`}>
                   {[["5", "M5"], ["15", "M15"], ["30", "M30"], ["60", "H1"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}

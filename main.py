@@ -1,29 +1,63 @@
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import sqlite3
 import time
 from bisect import bisect_right
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
+import config
+import migrations
 from sim import simulate
-from structure import aggregate as agg_bars, analyze as struct_analyze, report as struct_report
+from structure import (
+    aggregate as agg_bars,
+    analyze as struct_analyze,
+    report as struct_report,
+)
 
-app = FastAPI()
+# The API explorer (/docs) is off unless ENABLE_DOCS=1 in .env
+_docs = config.flag("ENABLE_DOCS")
+app = FastAPI(
+    docs_url="/docs" if _docs else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _docs else None,
+)
+# Browsers may call the API from this PC only. ALLOW_LAN=1 also allows private LAN addresses (phone testing);
+# EXTRA_ORIGINS="https://a.example,https://b.example" adds specific origins.
+_LAN = (
+    r"|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+"
+    if config.flag("ALLOW_LAN")
+    else ""
+)
 app.add_middleware(
     CORSMiddleware,
-    # localhost on any port, plus private LAN addresses (phone testing against the dev server)
-    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
+    allow_origin_regex=rf"^http://(localhost|127\.0\.0\.1{_LAN})(:\d+)?$",
+    allow_origins=[
+        o.strip() for o in config.get("EXTRA_ORIGINS").split(",") if o.strip()
+    ],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-API_KEY = "secret-test-key-123"
+SECRET_KEY = config.secret("SECRET_KEY", 48, 32)
+API_KEY = config.secret(
+    "EA_API_KEY"
+)  # the MT5 EA sends this; set the same value in the EA's API_Key input
+
+
+def ea_authorized(authorization: str | None) -> bool:
+    """Constant-time check of the EA's `Authorization: Bearer <key>` header."""
+    return hmac.compare_digest(
+        (authorization or "").encode(), f"Bearer {API_KEY}".encode()
+    )
+
+
 DB_FILE = "market_data.db"
 
 
@@ -52,8 +86,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS analyses (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             created_at INTEGER NOT NULL,
-            spot REAL, futures REAL,
-            image BLOB, rows_json TEXT, result_json TEXT,
+            result_json TEXT,
             signal TEXT
         )
     """)
@@ -70,8 +103,19 @@ def init_db():
             closed_at INTEGER, outcome TEXT, r REAL, result_json TEXT
         )
     """)
+    cursor.execute("""CREATE TABLE IF NOT EXISTS bot_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id INTEGER, symbol TEXT, side TEXT,
+            volume REAL, entry REAL, sl REAL, tp REAL, tp_r REAL, status TEXT, ticket INTEGER,
+            open_price REAL, close_price REAL, profit REAL, r REAL,
+            created_at INTEGER, updated_at INTEGER, note TEXT)""")
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS bot_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, level TEXT, msg TEXT)"
+    )
     conn.commit()
     conn.close()
+    # Tables above are created complete for a fresh database; changes to existing ones live in migrations.py.
+    for n in migrations.run(DB_FILE):
+        print(f"[db] applied migration {n}")
 
 
 init_db()
@@ -94,7 +138,9 @@ DEFAULT_SYMBOL = "XAUUSD.m"
 def pick_symbol(symbol: str | None) -> str:
     symbol = symbol or DEFAULT_SYMBOL
     if symbol not in SYMBOLS:
-        raise HTTPException(422, f"Unknown symbol {symbol}. Use one of: {', '.join(SYMBOLS)}")
+        raise HTTPException(
+            422, f"Unknown symbol {symbol}. Use one of: {', '.join(SYMBOLS)}"
+        )
     return symbol
 
 
@@ -109,11 +155,8 @@ def set_setting(key: str, value: str):
 
 
 def _secret() -> bytes:
-    sec = get_setting("token_secret")
-    if not sec:
-        sec = secrets.token_hex(32)
-        set_setting("token_secret", sec)
-    return sec.encode()
+    """Signing key for login tokens: SECRET_KEY from .env (never stored in the database)."""
+    return SECRET_KEY.encode()
 
 
 def _hash(pw: str, salt: str) -> str:
@@ -165,9 +208,11 @@ def register(c: Creds):
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
         conn.close()
         raise HTTPException(403, "An account already exists - sign in instead")
-    if len(c.password) < 6 or not c.username.strip():
+    if len(c.password) < MIN_PASSWORD or not c.username.strip():
         conn.close()
-        raise HTTPException(422, "Username required and password must be 6+ characters")
+        raise HTTPException(
+            422, f"Username required and password must be {MIN_PASSWORD}+ characters"
+        )
     salt = secrets.token_hex(16)
     conn.execute(
         "INSERT INTO users VALUES (?,?,?)",
@@ -178,16 +223,41 @@ def register(c: Creds):
     return {"token": make_token(c.username.strip())}
 
 
+MIN_PASSWORD = 8
+_FAILS: dict[str, list[float]] = {}  # "ip|username" -> times of recent failed logins
+_DUMMY_SALT = secrets.token_hex(16)
+
+
+def _throttle(key: str, record: bool = False):
+    """At most 5 failed logins per 5 minutes for the same address + username (slows password guessing)."""
+    now = time.time()
+    hits = [t for t in _FAILS.get(key, []) if now - t < 300]
+    if record:
+        hits.append(now)
+    _FAILS[key] = hits
+    if len(hits) >= 5:
+        raise HTTPException(
+            429, "Too many failed sign-ins. Wait 5 minutes and try again."
+        )
+
+
 @app.post("/api/auth/login")
-def login(c: Creds):
+def login(c: Creds, request: Request):
+    user = c.username.strip()
+    key = f"{request.client.host if request.client else '?'}|{user.lower()}"
+    _throttle(key)
     conn = sqlite3.connect(DB_FILE)
     row = conn.execute(
-        "SELECT salt, pw_hash FROM users WHERE username=?", (c.username.strip(),)
+        "SELECT salt, pw_hash FROM users WHERE username=?", (user,)
     ).fetchone()
     conn.close()
-    if not row or not hmac.compare_digest(row[1], _hash(c.password, row[0])):
+    # hash even for an unknown user so the response time does not reveal which usernames exist
+    pw_hash = _hash(c.password, row[0] if row else _DUMMY_SALT)
+    if not row or not hmac.compare_digest(row[1], pw_hash):
+        _throttle(key, record=True)
         raise HTTPException(401, "Wrong username or password")
-    return {"token": make_token(c.username.strip())}
+    _FAILS.pop(key, None)
+    return {"token": make_token(user)}
 
 
 class BarData(BaseModel):
@@ -209,7 +279,7 @@ def read_root():
 
 @app.post("/api/ingest")
 async def ingest_bar(bar: BarData, authorization: str = Header(None)):
-    if authorization != f"Bearer {API_KEY}":
+    if not ea_authorized(authorization):
         raise HTTPException(status_code=401, detail="Invalid API Key")
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
@@ -247,7 +317,7 @@ class BulkBars(BaseModel):
 @app.post("/api/ingest/bulk")
 async def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
     """History backfill: many bars per request instead of one HTTP call per bar."""
-    if authorization != f"Bearer {API_KEY}":
+    if not ea_authorized(authorization):
         raise HTTPException(status_code=401, detail="Invalid API Key")
     if len(body.bars) > 2000:
         raise HTTPException(422, "At most 2000 bars per request")
@@ -255,7 +325,20 @@ async def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
     before = conn.total_changes
     conn.executemany(
         "INSERT OR IGNORE INTO bars (symbol, timeframe, time, open, high, low, close, volume, spread) VALUES (?,?,?,?,?,?,?,?,?)",
-        [(b.symbol, b.timeframe, b.time, b.open, b.high, b.low, b.close, b.volume, b.spread) for b in body.bars],
+        [
+            (
+                b.symbol,
+                b.timeframe,
+                b.time,
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+                b.volume,
+                b.spread,
+            )
+            for b in body.bars
+        ],
     )
     conn.commit()
     inserted = conn.total_changes - before
@@ -290,8 +373,9 @@ def status():
 @app.get("/api/signals/active", response_class=PlainTextResponse)
 def active_signals(authorization: str = Header(None)):
     """Plain-text feed for the MT5 EA (same API key as /api/ingest).
-    One line per signal still waiting to be simulated: id;direction;level;created_utc;symbol"""
-    if authorization != f"Bearer {API_KEY}":
+    One line per signal still waiting to be simulated: id;direction;level;created_utc;symbol
+    """
+    if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
     cutoff = int(time.time()) - 2 * 86400
     conn = sqlite3.connect(DB_FILE)
@@ -323,10 +407,12 @@ def session_of(utc_hour: int) -> str:
     return "london" if utc_hour < 12 else "newyork"
 
 
-def htf_bias(m5: list[dict], times: list[int], cut_t: int, tf: int, crypto: bool = False) -> dict | None:
+def htf_bias(
+    m5: list[dict], times: list[int], cut_t: int, tf: int, crypto: bool = False
+) -> dict | None:
     """Structure bias of timeframe `tf` using only completed M5 bars with time <= cut_t."""
     k = bisect_right(times, cut_t)
-    cs = agg_bars(m5[max(0, k - 3000):k], tf)
+    cs = agg_bars(m5[max(0, k - 3000) : k], tf)
     if len(cs) < 26:
         return None
     st = struct_analyze(cs, 3 if tf < 60 else 2, None, crypto)
@@ -347,13 +433,23 @@ def htf_tag(side: str, tf: int, htf: dict) -> str:
     return "mixed" if any(b and b["bias"] != want for _, b in higher[:-1]) else "with"
 
 
-def market_view(conn, cfg: dict, as_of: int, tf: int | None = None, n: int | None = None, symbol: str | None = None) -> dict:
+def market_view(
+    conn,
+    cfg: dict,
+    as_of: int,
+    tf: int | None = None,
+    n: int | None = None,
+    symbol: str | None = None,
+) -> dict:
     """Everything the Analysis tab renders: candles, markings, entries and the written report.
-    Built only from COMPLETED M5 bars up to `as_of` (UTC epoch), aggregated to the chosen timeframe."""
+    Built only from COMPLETED M5 bars up to `as_of` (UTC epoch), aggregated to the chosen timeframe.
+    """
     tf = tf or int(float(cfg["struct_tf"]))
     n = n or int(float(cfg["struct_swing"]))
     if tf not in (5, 15, 30, 60) or not 1 <= n <= 10:
-        raise HTTPException(422, "Timeframe must be 5, 15, 30 or 60 and swing size 1-10")
+        raise HTTPException(
+            422, "Timeframe must be 5, 15, 30 or 60 and swing size 1-10"
+        )
     symbol = pick_symbol(symbol)
     crypto = SYMBOLS[symbol]["crypto"]
     off = int(float(cfg["broker_offset_h"]) * 3600)
@@ -363,25 +459,39 @@ def market_view(conn, cfg: dict, as_of: int, tf: int | None = None, n: int | Non
         (symbol, t_b - 300),
     ).fetchall()
     if not rows:
-        raise HTTPException(422, f"No {symbol} bars yet. Is the EA attached to that chart and syncing?")
+        raise HTTPException(
+            422, f"No {symbol} bars yet. Is the EA attached to that chart and syncing?"
+        )
     m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows][::-1]
     m5_times = [b["time"] for b in m5]
     bars = agg_bars(m5, tf)
     if len(bars) < 2 * n + 20:
-        raise HTTPException(422, f"Not enough {symbol} bars before this time ({len(bars)} candles). Is the EA syncing?")
+        raise HTTPException(
+            422,
+            f"Not enough {symbol} bars before this time ({len(bars)} candles). Is the EA syncing?",
+        )
     rules = {
         "retrace": float(cfg["entry_retrace"]),
         "wick": float(cfg["entry_wick"]),
         "buffer": float(cfg["entry_buffer"]),
+        "floor": float(cfg["entry_floor"]),
         "rr": float(cfg["sim_rr"]),
     }
     st = struct_analyze(bars, n, rules, crypto)
     first = max(0, len(bars) - 600)
     entries = [e for e in st.pop("entries") if e["i"] >= first]
-    for e in entries:  # what the higher timeframes and the session said when this entry formed
+    for (
+        e
+    ) in (
+        entries
+    ):  # what the higher timeframes and the session said when this entry formed
         close_b = e["t"] + tf * 60
         cut = close_b - 300
-        htf = {HTF_NAMES[t]: htf_bias(m5, m5_times, cut, t, crypto) for t in (15, 30, 60) if t > tf}
+        htf = {
+            HTF_NAMES[t]: htf_bias(m5, m5_times, cut, t, crypto)
+            for t in (15, 30, 60)
+            if t > tf
+        }
         e["context"] = {
             "htf": htf,
             "htf_tag": htf_tag(e["side"], tf, htf),
@@ -395,11 +505,16 @@ def market_view(conn, cfg: dict, as_of: int, tf: int | None = None, n: int | Non
             (symbol, t_b - 300),
         ).fetchall()
         if frow:
-            tail = (m5 + [dict(zip(("time", "open", "high", "low", "close"), r)) for r in frow])[-60:]
+            tail = (
+                m5
+                + [dict(zip(("time", "open", "high", "low", "close"), r)) for r in frow]
+            )[-60:]
             fc = agg_bars(tail, tf, keep_tail=True)[-1]
             if not bars or fc["time"] > bars[-1]["time"]:
                 forming = dict(fc, idx=len(bars), forming=True)
-    htf_now = {HTF_NAMES[t]: htf_bias(m5, m5_times, t_b - 300, t, crypto) for t in (15, 30, 60)}
+    htf_now = {
+        HTF_NAMES[t]: htf_bias(m5, m5_times, t_b - 300, t, crypto) for t in (15, 30, 60)
+    }
     rep = struct_report({**st, "entries": entries, "bars": len(bars)}, tf, htf_now)
     st.update(tf=tf, n=n)
     return {
@@ -419,7 +534,12 @@ def market_view(conn, cfg: dict, as_of: int, tf: int | None = None, n: int | Non
 
 
 @app.get("/api/market", dependencies=[Depends(require_auth)])
-def market(at: int | None = None, tf: int | None = None, n: int | None = None, symbol: str | None = None):
+def market(
+    at: int | None = None,
+    tf: int | None = None,
+    n: int | None = None,
+    symbol: str | None = None,
+):
     conn = sqlite3.connect(DB_FILE)
     try:
         return market_view(conn, sim_cfg(), at or int(time.time()), tf, n, symbol)
@@ -427,16 +547,23 @@ def market(at: int | None = None, tf: int | None = None, n: int | None = None, s
         conn.close()
 
 
-NATIVE_TF = {15: "15", 30: "30", 60: "16385"}  # how the EA labels MT5's own M15 / M30 / H1 bars
+NATIVE_TF = {
+    15: "15",
+    30: "30",
+    60: "16385",
+}  # how the EA labels MT5's own M15 / M30 / H1 bars
 
 
 @app.get("/api/parity", dependencies=[Depends(require_auth)])
 def parity(symbol: str | None = None, tf: int = 15, count: int = 400):
     """Is the chart the same as MT5's? Compares the candles the site builds from M5 bars with the candles MT5
-    itself reported for the same timeframe (stored by the EA), on the most recent `count` candles."""
+    itself reported for the same timeframe (stored by the EA), on the most recent `count` candles.
+    """
     symbol = pick_symbol(symbol)
     if tf not in NATIVE_TF:
-        raise HTTPException(422, "Parity is checked on M15, M30 and H1 (M5 is the source data)")
+        raise HTTPException(
+            422, "Parity is checked on M15, M30 and H1 (M5 is the source data)"
+        )
     conn = sqlite3.connect(DB_FILE)
     try:
         nat = conn.execute(
@@ -444,10 +571,20 @@ def parity(symbol: str | None = None, tf: int = 15, count: int = 400):
             (symbol, NATIVE_TF[tf], max(10, min(count, 2000))),
         ).fetchall()[::-1]
         if not nat:
-            return {"symbol": symbol, "tf": tf, "checked": 0, "note": "MT5 has not reported its own candles for this timeframe yet"}
+            return {
+                "symbol": symbol,
+                "tf": tf,
+                "checked": 0,
+                "note": "MT5 has not reported its own candles for this timeframe yet",
+            }
         t0 = nat[0][0] - tf * 60
-        m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in conn.execute(
-            "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' AND time>=? ORDER BY time", (symbol, t0))]
+        m5 = [
+            dict(zip(("time", "open", "high", "low", "close"), r))
+            for r in conn.execute(
+                "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' AND time>=? ORDER BY time",
+                (symbol, t0),
+            )
+        ]
         site = {b["time"]: b for b in agg_bars(m5, tf)}
         tick = SYMBOLS[symbol]["point"] * 2
         bad, missing = [], 0
@@ -455,12 +592,33 @@ def parity(symbol: str | None = None, tf: int = 15, count: int = 400):
             s = site.get(t)
             if not s:
                 missing += 1
-            elif max(abs(s["open"] - o), abs(s["high"] - h), abs(s["low"] - lo), abs(s["close"] - c)) > tick:
-                bad.append({"time": t, "mt5": [o, h, lo, c], "site": [s["open"], s["high"], s["low"], s["close"]]})
+            elif (
+                max(
+                    abs(s["open"] - o),
+                    abs(s["high"] - h),
+                    abs(s["low"] - lo),
+                    abs(s["close"] - c),
+                )
+                > tick
+            ):
+                bad.append(
+                    {
+                        "time": t,
+                        "mt5": [o, h, lo, c],
+                        "site": [s["open"], s["high"], s["low"], s["close"]],
+                    }
+                )
         return {
-            "symbol": symbol, "tf": tf, "checked": len(nat), "matching": len(nat) - len(bad) - missing,
-            "different": bad[:5], "n_different": len(bad), "missing_on_site": missing,
-            "first": nat[0][0], "last_mt5": nat[-1][0], "last_site": max(site) if site else None,
+            "symbol": symbol,
+            "tf": tf,
+            "checked": len(nat),
+            "matching": len(nat) - len(bad) - missing,
+            "different": bad[:5],
+            "n_different": len(bad),
+            "missing_on_site": missing,
+            "first": nat[0][0],
+            "last_mt5": nat[-1][0],
+            "last_site": max(site) if site else None,
         }
     finally:
         conn.close()
@@ -480,7 +638,9 @@ def save_signal(body: SaveSignal):
     cfg = sim_cfg()
     conn = sqlite3.connect(DB_FILE)
     try:
-        v = market_view(conn, cfg, body.at or int(time.time()), body.tf, body.n, body.symbol)
+        v = market_view(
+            conn, cfg, body.at or int(time.time()), body.tf, body.n, body.symbol
+        )
         e = next((x for x in v["entries"] if x["t"] == body.entry_t), None)
         if not e:
             raise HTTPException(404, "That entry is not in the current analysis window")
@@ -492,21 +652,52 @@ def save_signal(body: SaveSignal):
 
 def _store_signal(conn, v: dict, e: dict) -> tuple[int, bool]:
     """Write a mapped entry to the append-only analyses table. Returns (id, already_existed)."""
-    created = e["t"] + v["tf"] * 60 - int(v["offset_h"] * 3600)  # entry candle CLOSE, UTC
-    for i, sig, rj in conn.execute("SELECT id, signal, result_json FROM analyses WHERE created_at=?", (created,)).fetchall():
+    created = (
+        e["t"] + v["tf"] * 60 - int(v["offset_h"] * 3600)
+    )  # entry candle CLOSE, UTC
+    for i, sig, rj in conn.execute(
+        "SELECT id, signal, result_json FROM analyses WHERE created_at=?", (created,)
+    ).fetchall():
         old = json.loads(rj)
-        if sig == e["dir"] and abs(old.get("level", 0) - e["entry"]) < 1e-6 and (old.get("symbol") or DEFAULT_SYMBOL) == v["symbol"]:
+        if (
+            sig == e["dir"]
+            and abs(old.get("level", 0) - e["entry"]) < 1e-6
+            and (old.get("symbol") or DEFAULT_SYMBOL) == v["symbol"]
+        ):
             return i, True
-    st = {k: v["structure"][k] for k in ("bias", "phase", "protected", "shift", "swings", "events", "leg", "tf", "n")}
+    st = {
+        k: v["structure"][k]
+        for k in (
+            "bias",
+            "phase",
+            "protected",
+            "shift",
+            "swings",
+            "events",
+            "leg",
+            "tf",
+            "n",
+        )
+    }
     setup = f"{'Shift' if e['type'] == 'shift' else 'Trend continuation'} {e['side']} on a {'lower high' if e['side'] == 'sell' else 'higher low'}"
     result = {
-        "signal": e["dir"], "symbol": v["symbol"], "level": e["entry"], "sl": e["sl"], "tp": e["tp"], "type": e["type"],
-        "setup": setup, "tf": v["tf"], "structure": st, "entry": e, "report": v["report"],
-        "context": e.get("context"), "htf_now": v["htf"],
+        "signal": e["dir"],
+        "symbol": v["symbol"],
+        "level": e["entry"],
+        "sl": e["sl"],
+        "tp": e["tp"],
+        "type": e["type"],
+        "setup": setup,
+        "tf": v["tf"],
+        "structure": st,
+        "entry": e,
+        "report": v["report"],
+        "context": e.get("context"),
+        "htf_now": v["htf"],
     }
     cur = conn.execute(
-        "INSERT INTO analyses (created_at, spot, futures, image, rows_json, result_json, signal) VALUES (?,?,?,?,?,?,?)",
-        (created, e["entry"], e["entry"], None, "[]", json.dumps(result), e["dir"]),
+        "INSERT INTO analyses (created_at, result_json, signal) VALUES (?,?,?)",
+        (created, json.dumps(result), e["dir"]),
     )
     conn.commit()
     return cur.lastrowid, False
@@ -518,8 +709,22 @@ def symbols():
     now = int(time.time())
     out = []
     for sym, meta in SYMBOLS.items():
-        r = conn.execute("SELECT time, close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1", (sym,)).fetchone()
-        out.append({"symbol": sym, **meta, "price": r[1] if r else None, "age_s": (now + int(float(sim_cfg()["broker_offset_h"]) * 3600) - r[0]) if r else None})
+        r = conn.execute(
+            "SELECT time, close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1",
+            (sym,),
+        ).fetchone()
+        out.append(
+            {
+                "symbol": sym,
+                **meta,
+                "price": r[1] if r else None,
+                "age_s": (
+                    (now + int(float(sim_cfg()["broker_offset_h"]) * 3600) - r[0])
+                    if r
+                    else None
+                ),
+            }
+        )
     conn.close()
     return out
 
@@ -528,7 +733,7 @@ def symbols():
 def list_analyses():
     conn = sqlite3.connect(DB_FILE)
     rows = conn.execute(
-        """SELECT a.id, a.created_at, a.spot, a.futures, a.signal, a.result_json, t.outcome, t.r
+        """SELECT a.id, a.created_at, a.signal, a.result_json, t.outcome, t.r
            FROM analyses a LEFT JOIN trades t ON t.analysis_id = a.id ORDER BY a.id DESC"""
     ).fetchall()
     conn.close()
@@ -536,14 +741,12 @@ def list_analyses():
         {
             "id": i,
             "created_at": t,
-            "spot": sp,
-            "futures": fu,
             "signal": sg,
             "result": json.loads(rj),
             "outcome": oc,
             "r": r,
         }
-        for i, t, sp, fu, sg, rj, oc, r in rows
+        for i, t, sg, rj, oc, r in rows
     ]
 
 
@@ -561,6 +764,8 @@ SIM_DEFAULTS = {
     "entry_retrace": "0.3",
     "entry_wick": "2.0",
     "entry_buffer": "0.2",
+    "entry_floor": "0.75",  # minimum stop distance in ATR14 (backtest: removes noise-sized stops)
+    "entry_mode": "market",  # market = fill at the next open; limit = wait for price to return to the entry
 }
 
 
@@ -577,6 +782,8 @@ class SimCfg(BaseModel):
     entry_retrace: float = 0.3
     entry_wick: float = 2.0
     entry_buffer: float = 0.2
+    entry_floor: float = 0.75
+    entry_mode: str = "market"
 
 
 @app.get("/api/settings/sim", dependencies=[Depends(require_auth)])
@@ -586,10 +793,22 @@ def read_sim_cfg():
 
 @app.post("/api/settings/sim", dependencies=[Depends(require_auth)])
 def write_sim_cfg(c: SimCfg):
-    if c.sim_rr <= 0 or not 0 <= c.entry_retrace < 1 or c.entry_wick < 0 or c.entry_buffer < 0:
-        raise HTTPException(422, "R target must be positive, pullback 0-1, wick and buffer not negative")
+    if (
+        c.sim_rr <= 0
+        or not 0 <= c.entry_retrace < 1
+        or c.entry_wick < 0
+        or c.entry_buffer < 0
+        or c.entry_floor < 0
+    ):
+        raise HTTPException(
+            422, "R target must be positive, pullback 0-1, wick and buffer not negative"
+        )
     if c.struct_tf not in (5, 15, 30, 60) or not 1 <= c.struct_swing <= 10:
-        raise HTTPException(422, "Structure timeframe must be 5, 15, 30 or 60 and swing size 1-10")
+        raise HTTPException(
+            422, "Structure timeframe must be 5, 15, 30 or 60 and swing size 1-10"
+        )
+    if c.entry_mode not in ("market", "limit"):
+        raise HTTPException(422, "Entry mode must be market or limit")
     for k, v in c.model_dump().items():
         set_setting(k, str(v))
     return sim_cfg()
@@ -606,13 +825,17 @@ def run_simulation(analysis_id: int):
     locked = conn.execute(
         "SELECT result_json FROM trades WHERE analysis_id=?", (analysis_id,)
     ).fetchone()
-    if locked:  # audit view: the outcome is never recomputed; only derived labels are added when missing
+    if (
+        locked
+    ):  # audit view: the outcome is never recomputed; only derived labels are added when missing
         out = json.loads(locked["result_json"])
         an_ = json.loads(a["result_json"])
         out.setdefault("setup", an_.get("setup"))
         out.setdefault("structure", an_.get("structure"))
         if not out.get("context"):
-            out["context"] = an_.get("context") or entry_context(conn, sim_cfg(), analysis_id, an_)
+            out["context"] = an_.get("context") or entry_context(
+                conn, sim_cfg(), analysis_id, an_
+            )
         conn.close()
         return {**out, "locked": True}
     if not a["signal"]:
@@ -632,14 +855,17 @@ def run_simulation(analysis_id: int):
     q = f"SELECT {cols} FROM bars WHERE symbol=? AND timeframe='5' AND time"
     before = [
         dict(r)
-        for r in conn.execute(
-            q + " < ? ORDER BY time DESC LIMIT 900", (sym, t0)
-        )
+        for r in conn.execute(q + " < ? ORDER BY time DESC LIMIT 900", (sym, t0))
     ][::-1]
     after = [
         dict(r)
         for r in conn.execute(
-            q + " >= ? AND time <= ? ORDER BY time LIMIT 2000", (sym, t0, int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600) - 300)
+            q + " >= ? AND time <= ? ORDER BY time LIMIT 2000",
+            (
+                sym,
+                t0,
+                int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600) - 300,
+            ),
         )
     ]
     try:
@@ -653,6 +879,8 @@ def run_simulation(analysis_id: int):
             SYMBOLS[sym]["point"],
             int(float(cfg["sim_fill_bars"])),
             analysis.get("sl"),
+            cfg["entry_mode"],
+            bot_cfg()["tps"] or None,
         )
     except ValueError as e:
         conn.close()
@@ -669,11 +897,17 @@ def run_simulation(analysis_id: int):
     res.update(
         analysis_id=analysis_id,
         setup=analysis.get("setup"),
-        context=analysis.get("context") or entry_context(conn, cfg, analysis_id, analysis),
+        context=analysis.get("context")
+        or entry_context(conn, cfg, analysis_id, analysis),
         structure=analysis.get("structure"),
         symbol=sym,
         locked=False,
-        params={"atr_mult": cfg["sim_atr_mult"], "rr": cfg["sim_rr"]},
+        params={
+            "atr_mult": cfg["sim_atr_mult"],
+            "rr": cfg["sim_rr"],
+            "mode": cfg["entry_mode"],
+            "tps": bot_cfg()["tps"],
+        },
     )
     if res["status"] in ("closed", "no_fill"):
         conn.execute(
@@ -707,10 +941,20 @@ def entry_context(conn, cfg: dict, aid: int, j: dict) -> dict | None:
             "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' AND time<=? ORDER BY time DESC LIMIT 4000",
             (sym, close_b - 300),
         ).fetchall()
-        m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows][::-1]
+        m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows][
+            ::-1
+        ]
         times = [b["time"] for b in m5]
-        htf = {HTF_NAMES[t]: htf_bias(m5, times, close_b - 300, t, crypto) for t in (15, 30, 60) if t > tf}
-        ctx = {"htf": htf, "htf_tag": htf_tag(e["side"], tf, htf), "session": session_of(((close_b - off) // 3600) % 24)}
+        htf = {
+            HTF_NAMES[t]: htf_bias(m5, times, close_b - 300, t, crypto)
+            for t in (15, 30, 60)
+            if t > tf
+        }
+        ctx = {
+            "htf": htf,
+            "htf_tag": htf_tag(e["side"], tf, htf),
+            "session": session_of(((close_b - off) // 3600) % 24),
+        }
     _CTX_CACHE[aid] = ctx
     return ctx
 
@@ -729,13 +973,23 @@ def dashboard():
     kind_of = {}
     for i_, _, _, rj_ in an:
         k_ = json.loads(rj_)
-        kind_of[i_] = k_.get("type") or "legacy"  # 'shift' / 'continuation'; older Barchart analyses = legacy
+        kind_of[i_] = (
+            k_.get("type") or "legacy"
+        )  # 'shift' / 'continuation'; older Barchart analyses = legacy
     by_k: dict[str, list[float]] = {}
     for aid, o, r in tr:
         if o != "No Fill":
             by_k.setdefault(kind_of.get(aid, "legacy"), []).append(r)
+
     def grp(d):
-        return {k: {"trades": len(v), "wins": sum(1 for x in v if x > 0), "avg_r": round(sum(v) / len(v), 2)} for k, v in d.items()}
+        return {
+            k: {
+                "trades": len(v),
+                "wins": sum(1 for x in v if x > 0),
+                "avg_r": round(sum(v) / len(v), 2),
+            }
+            for k, v in d.items()
+        }
 
     by_type = grp(by_k)
     by_h: dict[str, list[float]] = {}
@@ -824,26 +1078,12 @@ def bot_cfg() -> dict:
     }
 
 
-def _init_bot_tables():
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS bot_orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id INTEGER, symbol TEXT, side TEXT,
-            volume REAL, entry REAL, sl REAL, tp REAL, tp_r REAL, status TEXT, ticket INTEGER,
-            open_price REAL, close_price REAL, profit REAL, r REAL,
-            created_at INTEGER, updated_at INTEGER, note TEXT)"""
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS bot_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, level TEXT, msg TEXT)")
-    conn.commit()
-    conn.close()
-
-
-_init_bot_tables()
-
-
 def blog(msg: str, level: str = "info"):
     conn = sqlite3.connect(DB_FILE)
-    conn.execute("INSERT INTO bot_log (ts, level, msg) VALUES (?,?,?)", (int(time.time()), level, msg))
+    conn.execute(
+        "INSERT INTO bot_log (ts, level, msg) VALUES (?,?,?)",
+        (int(time.time()), level, msg),
+    )
     conn.execute("DELETE FROM bot_log WHERE id <= (SELECT MAX(id) FROM bot_log) - 600")
     conn.commit()
     conn.close()
@@ -854,13 +1094,19 @@ def link_info() -> dict:
     j = json.loads(raw) if raw else {}
     age = int(time.time()) - j["last_seen"] if j.get("last_seen") else None
     now = int(time.time())
-    return {**j, "age_s": age, "connected": age is not None and age < LINK_FRESH_S,
-            "sym_age": {k: now - v for k, v in (j.get("symbols") or {}).items()}}
+    return {
+        **j,
+        "age_s": age,
+        "connected": age is not None and age < LINK_FRESH_S,
+        "sym_age": {k: now - v for k, v in (j.get("symbols") or {}).items()},
+    }
 
 
 def active_count(conn) -> int:
     q = ",".join("?" * len(ACTIVE))
-    return conn.execute(f"SELECT COUNT(*) FROM bot_orders WHERE status IN ({q})", ACTIVE).fetchone()[0]
+    return conn.execute(
+        f"SELECT COUNT(*) FROM bot_orders WHERE status IN ({q})", ACTIVE
+    ).fetchone()[0]
 
 
 def queue_orders(conn, cfg: dict, signal_id: int, sym: str, e: dict, last_close: float):
@@ -885,13 +1131,29 @@ def queue_orders(conn, cfg: dict, signal_id: int, sym: str, e: dict, last_close:
         conn.execute(
             """INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (signal_id, sym, e["side"], cfg["lots"][sym], entry, sl, tp, r, "queued" if live else "dry", now, now,
-             None if live else "dry run: no order was sent"),
+            (
+                signal_id,
+                sym,
+                e["side"],
+                cfg["lots"][sym],
+                entry,
+                sl,
+                tp,
+                r,
+                "queued" if live else "dry",
+                now,
+                now,
+                None if live else "dry run: no order was sent",
+            ),
         )
     conn.commit()
     mode = "queued for MT5" if live else "recorded (dry run, nothing sent to MT5)"
-    return f"{len(tps)} orders {mode}: {e['side'].upper()} {cfg['lots'][sym]} lot, entry {entry:.2f}, SL {sl:.2f}, TP " + " / ".join(
-        f"{(entry - r * risk if sell else entry + r * risk):.2f} ({r:g}R)" for r in tps
+    return (
+        f"{len(tps)} orders {mode}: {e['side'].upper()} {cfg['lots'][sym]} lot, entry {entry:.2f}, SL {sl:.2f}, TP "
+        + " / ".join(
+            f"{(entry - r * risk if sell else entry + r * risk):.2f} ({r:g}R)"
+            for r in tps
+        )
     )
 
 
@@ -926,21 +1188,46 @@ def scan_symbol(sym: str, cfg: dict):
         if rep.get("active") is None:
             if new_bar:
                 st = v["structure"]
-                blog(f"{label} M{v['tf']}: {st['bias']} structure, {rep['entry_status']}")
+                blog(
+                    f"{label} M{v['tf']}: {st['bias']} structure, {rep['entry_status']}"
+                )
             return
         e = v["entries"][-1]
         sid, existing = _store_signal(conn, v, e)
-        if conn.execute("SELECT COUNT(*) FROM bot_orders WHERE signal_id=?", (sid,)).fetchone()[0]:
+        if conn.execute(
+            "SELECT COUNT(*) FROM bot_orders WHERE signal_id=?", (sid,)
+        ).fetchone()[0]:
             return  # already handled
-        blog(f"SIGNAL #{sid} {label}: {e['side'].upper()} {'shift' if e['type'] == 'shift' else 'continuation'} "
-             f"at {e['entry']:.2f}, stop {e['sl']:.2f} ({'saved to Analysis' if not existing else 'already in Analysis'})", "signal")
-        last = conn.execute("SELECT close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1", (sym,)).fetchone()
+        blog(
+            f"SIGNAL #{sid} {label}: {e['side'].upper()} {'shift' if e['type'] == 'shift' else 'continuation'} "
+            f"at {e['entry']:.2f}, stop {e['sl']:.2f} ({'saved to Analysis' if not existing else 'already in Analysis'})",
+            "signal",
+        )
+        last = conn.execute(
+            "SELECT close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1",
+            (sym,),
+        ).fetchone()
         with BOT_LOCK:
             note = queue_orders(conn, cfg, sid, sym, e, last[0])
-            if note.endswith("skipped"):  # remember we looked, so the same signal is not retried every cycle
+            if note.endswith(
+                "skipped"
+            ):  # remember we looked, so the same signal is not retried every cycle
                 conn.execute(
                     "INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (sid, sym, e["side"], 0, e["entry"], e["sl"], e["tp"], 0, "skipped", int(time.time()), int(time.time()), note),
+                    (
+                        sid,
+                        sym,
+                        e["side"],
+                        0,
+                        e["entry"],
+                        e["sl"],
+                        e["tp"],
+                        0,
+                        "skipped",
+                        int(time.time()),
+                        int(time.time()),
+                        note,
+                    ),
                 )
                 conn.commit()
         blog(f"Signal #{sid}: {note}", "warn" if note.endswith("skipped") else "order")
@@ -953,14 +1240,28 @@ def housekeeping(cfg: dict):
     conn = sqlite3.connect(DB_FILE)
     now = int(time.time())
     fill_s = int(float(sim_cfg()["sim_fill_bars"])) * 300
-    for oid, st, sym, created in conn.execute("SELECT id, status, symbol, created_at FROM bot_orders WHERE status IN ('queued','sent','pending')").fetchall():
+    for oid, st, sym, created in conn.execute(
+        "SELECT id, status, symbol, created_at FROM bot_orders WHERE status IN ('queued','sent','pending')"
+    ).fetchall():
         if st == "queued" and now - created > 120:
-            conn.execute("UPDATE bot_orders SET status='cancelled', note=?, updated_at=? WHERE id=?",
-                         ("EA did not pick the order up in 2 minutes (is the EA attached, AutoTrading on and Allow_Live_Orders set?)", now, oid))
+            conn.execute(
+                "UPDATE bot_orders SET status='cancelled', note=?, updated_at=? WHERE id=?",
+                (
+                    "EA did not pick the order up in 2 minutes (is the EA attached, AutoTrading on and Allow_Live_Orders set?)",
+                    now,
+                    oid,
+                ),
+            )
             blog(f"Order #{oid} {sym} cancelled: EA did not pick it up in time", "warn")
         elif st == "pending" and now - created > fill_s:
-            conn.execute("UPDATE bot_orders SET status='cancel_req', note='limit not filled within the fill window', updated_at=? WHERE id=?", (now, oid))
-            blog(f"Order #{oid} {sym} not filled in {fill_s // 60} min, asking MT5 to cancel it", "warn")
+            conn.execute(
+                "UPDATE bot_orders SET status='cancel_req', note='limit not filled within the fill window', updated_at=? WHERE id=?",
+                (now, oid),
+            )
+            blog(
+                f"Order #{oid} {sym} not filled in {fill_s // 60} min, asking MT5 to cancel it",
+                "warn",
+            )
     conn.commit()
     conn.close()
 
@@ -994,17 +1295,31 @@ def bot_status():
     cfg = bot_cfg()
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
-    orders = [dict(r) for r in conn.execute("SELECT * FROM bot_orders WHERE status != 'skipped' ORDER BY id DESC LIMIT 30")]
+    orders = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM bot_orders WHERE status != 'skipped' ORDER BY id DESC LIMIT 30"
+        )
+    ]
     n_active = active_count(conn)
     last_log = conn.execute("SELECT COALESCE(MAX(id),0) FROM bot_log").fetchone()[0]
     conn.close()
-    return {"config": cfg, "link": link_info(), "active": n_active, "orders": orders, "last_log": last_log}
+    return {
+        "config": cfg,
+        "link": link_info(),
+        "active": n_active,
+        "orders": orders,
+        "last_log": last_log,
+    }
 
 
 @app.get("/api/bot/log", dependencies=[Depends(require_auth)])
 def bot_log(after: int = 0):
     conn = sqlite3.connect(DB_FILE)
-    rows = conn.execute("SELECT id, ts, level, msg FROM bot_log WHERE id > ? ORDER BY id DESC LIMIT 200", (after,)).fetchall()
+    rows = conn.execute(
+        "SELECT id, ts, level, msg FROM bot_log WHERE id > ? ORDER BY id DESC LIMIT 200",
+        (after,),
+    ).fetchall()
     conn.close()
     return [{"id": i, "ts": t, "level": lv, "msg": m} for i, t, lv, m in rows[::-1]]
 
@@ -1016,14 +1331,23 @@ def bot_start():
         raise HTTPException(422, "Enable at least one symbol in the bot settings first")
     set_setting("bot_running", "1")
     names = ", ".join(SYMBOLS[s]["label"] for s in cfg["symbols"])
-    blog(f"Bot STARTED. Watching {names}. Mode: {'LIVE, orders go to MT5' if cfg['live'] else 'DRY RUN, nothing is sent to MT5'}. "
-         f"Up to {len(cfg['tps'])} orders per signal, {MAX_TRADES} active at most.", "signal")
+    blog(
+        f"Bot STARTED. Watching {names}. Mode: {'LIVE, orders go to MT5' if cfg['live'] else 'DRY RUN, nothing is sent to MT5'}. "
+        f"Up to {len(cfg['tps'])} orders per signal, {MAX_TRADES} active at most.",
+        "signal",
+    )
     if cfg["live"]:
         lk = link_info()
         if not lk["connected"]:
-            blog("MT5 is not connected yet: orders will wait for the EA (attach it and enable AutoTrading).", "warn")
+            blog(
+                "MT5 is not connected yet: orders will wait for the EA (attach it and enable AutoTrading).",
+                "warn",
+            )
         elif not lk.get("orders_enabled"):
-            blog("MT5 is connected but the EA has Allow_Live_Orders switched off, so it will refuse orders.", "warn")
+            blog(
+                "MT5 is connected but the EA has Allow_Live_Orders switched off, so it will refuse orders.",
+                "warn",
+            )
     _last_note.clear()
     _seen_bar.clear()
     return bot_status()
@@ -1035,13 +1359,24 @@ def bot_stop():
     now = int(time.time())
     with BOT_LOCK:
         conn = sqlite3.connect(DB_FILE)
-        n_q = conn.execute("UPDATE bot_orders SET status='cancelled', note='bot stopped before the order was sent', updated_at=? WHERE status IN ('queued')", (now,)).rowcount
-        n_p = conn.execute("UPDATE bot_orders SET status='cancel_req', note='bot stopped', updated_at=? WHERE status IN ('sent','pending')", (now,)).rowcount
-        n_o = conn.execute("SELECT COUNT(*) FROM bot_orders WHERE status='open'").fetchone()[0]
+        n_q = conn.execute(
+            "UPDATE bot_orders SET status='cancelled', note='bot stopped before the order was sent', updated_at=? WHERE status IN ('queued')",
+            (now,),
+        ).rowcount
+        n_p = conn.execute(
+            "UPDATE bot_orders SET status='cancel_req', note='bot stopped', updated_at=? WHERE status IN ('sent','pending')",
+            (now,),
+        ).rowcount
+        n_o = conn.execute(
+            "SELECT COUNT(*) FROM bot_orders WHERE status='open'"
+        ).fetchone()[0]
         conn.commit()
         conn.close()
-    blog(f"Bot STOPPED. No new signals will be taken. Cancelled {n_q} queued and asked MT5 to cancel {n_p} waiting orders."
-         + (f" {n_o} open positions keep their stop and target." if n_o else ""), "signal")
+    blog(
+        f"Bot STOPPED. No new signals will be taken. Cancelled {n_q} queued and asked MT5 to cancel {n_p} waiting orders."
+        + (f" {n_o} open positions keep their stop and target." if n_o else ""),
+        "signal",
+    )
     return bot_status()
 
 
@@ -1056,7 +1391,9 @@ class BotCfg(BaseModel):
 @app.post("/api/bot/config", dependencies=[Depends(require_auth)])
 def bot_set_config(c: BotCfg):
     if not 1 <= len(c.tps) <= MAX_TRADES or any(not 0.1 <= x <= 20 for x in c.tps):
-        raise HTTPException(422, f"Give 1 to {MAX_TRADES} take-profit levels between 0.1R and 20R")
+        raise HTTPException(
+            422, f"Give 1 to {MAX_TRADES} take-profit levels between 0.1R and 20R"
+        )
     if any(s not in SYMBOLS for s in c.symbols):
         raise HTTPException(422, "Unknown symbol")
     for s, lot in c.lots.items():
@@ -1071,7 +1408,10 @@ def bot_set_config(c: BotCfg):
     for s, lot in c.lots.items():
         set_setting(f"bot_lot_{s}", f"{lot:g}")
     if c.live != now["live"]:
-        blog(f"Mode changed to {'LIVE (real orders)' if c.live else 'DRY RUN (nothing sent)'}", "warn")
+        blog(
+            f"Mode changed to {'LIVE (real orders)' if c.live else 'DRY RUN (nothing sent)'}",
+            "warn",
+        )
     return bot_status()
 
 
@@ -1099,8 +1439,9 @@ def _oid(comment: str) -> int | None:
 @app.post("/api/bot/heartbeat", response_class=PlainTextResponse)
 def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
     """Called by the EA every few seconds. Reports the account and the orders it holds; the reply is the list of
-    commands for it: PLACE;id;symbol;side;volume;entry;sl;tp  and  CANCEL;id;ticket"""
-    if authorization != f"Bearer {API_KEY}":
+    commands for it: PLACE;id;symbol;side;volume;entry;sl;tp;market(1/0)  and  CANCEL;id;ticket
+    """
+    if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
     if h.symbol not in SYMBOLS:
         return ""
@@ -1110,17 +1451,28 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
         raw = get_setting("mt5_link")
         link = json.loads(raw) if raw else {}
         was = link.get("last_seen") and now - link["last_seen"] < LINK_FRESH_S
-        link.update(last_seen=now, account=h.account, orders_enabled=h.orders_enabled, algo=h.algo, version=h.version)
+        link.update(
+            last_seen=now,
+            account=h.account,
+            orders_enabled=h.orders_enabled,
+            algo=h.algo,
+            version=h.version,
+        )
         link.setdefault("symbols", {})[h.symbol] = now
         set_setting("mt5_link", json.dumps(link))
         if not was:
             acc = h.account or {}
-            blog(f"MT5 connected: account {acc.get('login', '?')} on {acc.get('server', '?')} "
-                 f"({acc.get('mode', '?')}), EA {h.version}", "signal")
+            blog(
+                f"MT5 connected: account {acc.get('login', '?')} on {acc.get('server', '?')} "
+                f"({acc.get('mode', '?')}), EA {h.version}",
+                "signal",
+            )
         conn = sqlite3.connect(DB_FILE)
         logs: list = []
 
-        def L(m, lv="info"):  # logged after the connection closes (a second writer would hit "database is locked")
+        def L(
+            m, lv="info"
+        ):  # logged after the connection closes (a second writer would hit "database is locked")
             logs.append((m, lv))
 
         conn.row_factory = sqlite3.Row
@@ -1128,13 +1480,17 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
         for p in h.positions:
             oid = _oid(p.get("comment", ""))
             if oid:
-                conn.execute("UPDATE bot_orders SET status='open', ticket=?, open_price=?, profit=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','open','cancel_req')",
-                             (p.get("ticket"), p.get("price_open"), p.get("profit"), now, oid))
+                conn.execute(
+                    "UPDATE bot_orders SET status='open', ticket=?, open_price=?, profit=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','open','cancel_req')",
+                    (p.get("ticket"), p.get("price_open"), p.get("profit"), now, oid),
+                )
         for p in h.pendings:
             oid = _oid(p.get("comment", ""))
             if oid:
-                conn.execute("UPDATE bot_orders SET status=CASE WHEN status='cancel_req' THEN 'cancel_req' ELSE 'pending' END, ticket=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','cancel_req')",
-                             (p.get("ticket"), now, oid))
+                conn.execute(
+                    "UPDATE bot_orders SET status=CASE WHEN status='cancel_req' THEN 'cancel_req' ELSE 'pending' END, ticket=?, updated_at=? WHERE id=? AND status IN ('queued','sent','pending','cancel_req')",
+                    (p.get("ticket"), now, oid),
+                )
         for c in h.closed:
             oid = _oid(c.get("comment", ""))
             if not oid:
@@ -1143,36 +1499,67 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
             if o and o["status"] != "closed":
                 risk = abs(o["entry"] - o["sl"]) or 1
                 op = c.get("price_open") or o["open_price"] or o["entry"]
-                r = ((c["price_close"] - op) if o["side"] == "buy" else (op - c["price_close"])) / risk
-                conn.execute("UPDATE bot_orders SET status='closed', close_price=?, profit=?, r=?, updated_at=? WHERE id=?",
-                             (c.get("price_close"), c.get("profit"), round(r, 2), now, oid))
-                L(f"Order #{oid} {o['symbol']} {o['side'].upper()} closed at {c['price_close']}: {r:+.2f}R, {c.get('profit', 0):+.2f} {h.account.get('currency', '')}",
-                     "win" if r > 0 else "loss")
+                r = (
+                    (c["price_close"] - op)
+                    if o["side"] == "buy"
+                    else (op - c["price_close"])
+                ) / risk
+                conn.execute(
+                    "UPDATE bot_orders SET status='closed', close_price=?, profit=?, r=?, updated_at=? WHERE id=?",
+                    (c.get("price_close"), c.get("profit"), round(r, 2), now, oid),
+                )
+                L(
+                    f"Order #{oid} {o['symbol']} {o['side'].upper()} closed at {c['price_close']}: {r:+.2f}R, {c.get('profit', 0):+.2f} {h.account.get('currency', '')}",
+                    "win" if r > 0 else "loss",
+                )
         for f in h.failed:
             oid = _oid(f"GS#{f.get('id')}")
             if oid:
-                conn.execute("UPDATE bot_orders SET status='failed', note=?, updated_at=? WHERE id=? AND status IN ('queued','sent')", (str(f.get("reason", ""))[:200], now, oid))
+                conn.execute(
+                    "UPDATE bot_orders SET status='failed', note=?, updated_at=? WHERE id=? AND status IN ('queued','sent')",
+                    (str(f.get("reason", ""))[:200], now, oid),
+                )
                 L(f"Order #{oid} failed in MT5: {f.get('reason')}", "error")
         # orders the EA no longer holds: a cancelled/expired pending, or a sent order that never appeared
         held = {_oid(x.get("comment", "")) for x in h.positions + h.pendings + h.closed}
-        for o in conn.execute("SELECT * FROM bot_orders WHERE symbol=? AND status IN ('sent','pending','cancel_req','open')", (h.symbol,)).fetchall():
+        for o in conn.execute(
+            "SELECT * FROM bot_orders WHERE symbol=? AND status IN ('sent','pending','cancel_req','open')",
+            (h.symbol,),
+        ).fetchall():
             if o["id"] in held or now - o["updated_at"] < 60:
                 continue
             if o["status"] == "open":
                 continue  # closed deals arrive in `closed`; keep it open until they do
-            conn.execute("UPDATE bot_orders SET status='cancelled', updated_at=?, note=COALESCE(note,'') || ' (gone from MT5)' WHERE id=?", (now, o["id"]))
+            conn.execute(
+                "UPDATE bot_orders SET status='cancelled', updated_at=?, note=COALESCE(note,'') || ' (gone from MT5)' WHERE id=?",
+                (now, o["id"]),
+            )
         conn.commit()
         # commands
         lines = []
-        for o in conn.execute("SELECT * FROM bot_orders WHERE symbol=? AND status='cancel_req'", (h.symbol,)).fetchall():
+        for o in conn.execute(
+            "SELECT * FROM bot_orders WHERE symbol=? AND status='cancel_req'",
+            (h.symbol,),
+        ).fetchall():
             if o["ticket"]:
                 lines.append(f"CANCEL;{o['id']};{o['ticket']}")
         if cfg["running"] and cfg["live"]:
             if h.orders_enabled and h.algo:
-                for o in conn.execute("SELECT * FROM bot_orders WHERE symbol=? AND status='queued' ORDER BY id", (h.symbol,)).fetchall():
-                    lines.append(f"PLACE;{o['id']};{o['symbol']};{o['side']};{o['volume']};{o['entry']};{o['sl']};{o['tp']}")
-                    conn.execute("UPDATE bot_orders SET status='sent', updated_at=? WHERE id=?", (now, o["id"]))
-                    L(f"Order #{o['id']} sent to MT5: {o['side'].upper()} {o['volume']} {o['symbol']} @ {o['entry']:.2f}, SL {o['sl']:.2f}, TP {o['tp']:.2f}", "order")
+                for o in conn.execute(
+                    "SELECT * FROM bot_orders WHERE symbol=? AND status='queued' ORDER BY id",
+                    (h.symbol,),
+                ).fetchall():
+                    lines.append(
+                        f"PLACE;{o['id']};{o['symbol']};{o['side']};{o['volume']};{o['entry']};{o['sl']};{o['tp']};{1 if sim_cfg()['entry_mode'] == 'market' else 0}"
+                    )
+                    conn.execute(
+                        "UPDATE bot_orders SET status='sent', updated_at=? WHERE id=?",
+                        (now, o["id"]),
+                    )
+                    L(
+                        f"Order #{o['id']} sent to MT5: {o['side'].upper()} {o['volume']} {o['symbol']} @ {o['entry']:.2f}, SL {o['sl']:.2f}, TP {o['tp']:.2f}",
+                        "order",
+                    )
                 conn.commit()
         conn.close()
     for m, lv in logs:

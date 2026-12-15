@@ -232,6 +232,23 @@ export default function SimulateScreen() {
                       <Stat label="Best so far" value={`+${m.mfe.toFixed(2)}R`} tone="text-emerald-400" sub="max profit" />
                       <Stat label="Worst so far" value={`-${m.mae.toFixed(2)}R`} tone={m.mae >= 0.75 ? "text-rose-400" : "text-amber-300"} sub="max drawdown" />
                     </div>
+                    {res.legs?.length > 1 && (
+                      <div className="mt-3 rounded-lg border border-slate-700 p-2.5">
+                        <p className="text-[11px] uppercase tracking-wide text-slate-500 mb-1.5">Orders per signal (as the bot sends them)</p>
+                        <ul className="space-y-1">
+                          {res.legs.map((l) => {
+                            const hit = l.exit_idx != null && l.exit_idx <= upto;
+                            return (
+                              <li key={l.r_target} className="flex justify-between text-xs">
+                                <span className="text-slate-300">TP {l.r_target}R · {l.tp}</span>
+                                <span className={hit ? (l.outcome === "Win" ? "text-emerald-400" : "text-rose-400") : "text-slate-500"}>{hit ? `${l.outcome} ${sgn(l.r, 1)}R` : "open"}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                        {done && res.total_r != null && <p className="text-xs text-slate-400 mt-2">All orders together: <b className={res.total_r >= 0 ? "text-emerald-400" : "text-rose-400"}>{sgn(res.total_r, 1)}R</b></p>}
+                      </div>
+                    )}
                   </>
                 ) : (
                   <div className="space-y-2 text-sm">
@@ -269,7 +286,7 @@ export default function SimulateScreen() {
                 <div className="space-y-3">
                   {res.structure ? <StructureCard st={res.structure} /> : <p className="text-sm text-slate-500">This older signal has no structure snapshot.</p>}
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    The order is a limit at the close of the rejection candle and fills when the MT5 price returns to it. The stop sits beyond that candle and never moves.
+                    {res.mode === "market" ? "The order is a market order at the open of the first candle after the signal, the same as the bot." : "The order is a limit at the close of the rejection candle and fills when the MT5 price returns to it; it is cancelled if price runs away without touching it."} The stop never moves.
                     Buys pay the ask, so the spread is included. If stop and target are touched in the same candle, the stop counts first.
                     Shortcuts: space plays or pauses, the arrow keys step one candle.
                   </p>

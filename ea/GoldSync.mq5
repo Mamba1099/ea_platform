@@ -4,13 +4,13 @@
 //+------------------------------------------------------------------+
 #property copyright "Your Trading Project"
 #property link      ""
-#property version   "1.05"
+#property version   "1.08"
 #property strict
 
 #include <Trade/Trade.mqh>
 
 // --- Inputs ---
-input string   API_Key = "secret-test-key-123"; // Generate this in the web app Settings tab
+input string   API_Key = "";          // Paste EA_API_KEY from the backend's .env file (required)
 input string   Server_URL = "http://127.0.0.1:8000/api/ingest"; // Local PC for now
 
 input string   Bulk_URL = "http://127.0.0.1:8000/api/ingest/bulk"; // History backfill endpoint
@@ -24,6 +24,7 @@ input bool     Allow_Live_Orders = false;   // MASTER SWITCH. false = this EA ne
 input bool     Allow_Real_Account = false;  // Extra lock: must be true before it may trade a REAL-money account
 input long     Magic = 7770001;             // Identifies the bot's orders
 input int      Max_Slippage_Points = 50;    // Allowed slippage on market orders
+input int      Max_Entry_Drift_Points = 400; // Market-mode orders: refuse if price moved further than this from the signal entry
 input int      Max_Open_Orders = 3;         // Hard cap on open positions + pending orders held by the bot
 input color    Level_Color = clrGold;   // Signal level line
 input color    Buy_Color = clrLime;     // Arrow colour for buy signals
@@ -46,9 +47,30 @@ bool is_backfilling = false;
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
 //+------------------------------------------------------------------+
+string g_key = "";   // API_Key with spaces, quotes and an "EA_API_KEY=" prefix removed (easy to paste along with the .env line)
+
+string CleanKey(string k)
+  {
+   StringReplace(k, "EA_API_KEY=", "");
+   StringReplace(k, "\"", "");
+   StringReplace(k, "'", "");
+   StringReplace(k, " ", "");
+   StringReplace(k, "\t", "");
+   StringReplace(k, "\r", "");
+   StringReplace(k, "\n", "");
+   return k;
+  }
+
 int OnInit()
   {
    Print("GoldSync EA started. Syncing to: ", Server_URL);
+   g_key = CleanKey(API_Key);
+   Print("GoldSync: API key accepted by the EA, ", StringLen(g_key), " characters (the server expects 32).");
+   if(StringLen(g_key) < 24)
+     {
+      Alert("GoldSync: set the API_Key input to the EA_API_KEY value from the backend .env file.");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
    
    // Prevent multiple backfills if EA restarts quickly
    if(!is_backfilling)
@@ -122,7 +144,7 @@ void PollSignals()
   {
    char post[], result[];
    string result_headers;
-   string headers = "Authorization: Bearer " + API_Key + "\r\n";
+   string headers = "Authorization: Bearer " + g_key + "\r\n";
    int res = WebRequest("GET", Signals_URL, headers, 5000, post, result, result_headers);
    if(res != 200) return;                       // keep what we have; try again next tick
 
@@ -250,7 +272,7 @@ bool PostBulk(const string json)
    string result_headers;
    StringToCharArray(json, post_data, 0, StringLen(json), CP_UTF8);
    string headers = "Content-Type: application/json\r\n";
-   headers += "Authorization: Bearer " + API_Key + "\r\n";
+   headers += "Authorization: Bearer " + g_key + "\r\n";
    int res = WebRequest("POST", Bulk_URL, headers, 15000, post_data, result, result_headers);
    if(res == 200) return true;
    if(res == -1) Print("Backfill: WebRequest failed (error ", GetLastError(), "). Check the URL whitelist for ", Bulk_URL);
@@ -312,7 +334,7 @@ void SendBar(string symbol, ENUM_TIMEFRAMES tf, int shift)
    string result_headers;
    
    string headers = "Content-Type: application/json\r\n";
-   headers += "Authorization: Bearer " + API_Key + "\r\n";
+   headers += "Authorization: Bearer " + g_key + "\r\n";
    
    int res = WebRequest("POST", Server_URL, headers, 5000, post_data, result, result_headers);
    
@@ -440,7 +462,7 @@ bool CheckStops(const bool is_buy, const double ref, const double sl, const doub
    return true;
   }
 
-void PlaceOrder(const long id, const bool is_buy, double vol, double entry, double sl, double tp)
+void PlaceOrder(const long id, const bool is_buy, double vol, double entry, double sl, double tp, const bool market)
   {
    string why = "";
    if(!OrdersEnabled() || !AlgoOn())
@@ -460,7 +482,15 @@ void PlaceOrder(const long id, const bool is_buy, double vol, double entry, doub
    string comment = "GS#" + IntegerToString(id);
    bool ok = false;
 
-   if(is_buy)
+   if(market)   // market mode: enter now at the current price, unless it already ran away from the signal
+     {
+      double cur = is_buy ? ask : bid;
+      if(MathAbs(cur - entry) > Max_Entry_Drift_Points * _Point)
+        { AddFailure(id, "price moved " + DoubleToString(MathAbs(cur - entry), _Digits) + " from the signal entry, market entry skipped"); return; }
+      if(!CheckStops(is_buy, cur, sl, tp, why)) { AddFailure(id, why); return; }
+      ok = is_buy ? trade.Buy(vol, _Symbol, 0, sl, tp, comment) : trade.Sell(vol, _Symbol, 0, sl, tp, comment);
+     }
+   else if(is_buy)
      {
       if(ask <= entry)   // price is already at or below the level: take it now
         {
@@ -507,7 +537,7 @@ void Heartbeat()
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL ? "real" :
       ((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "demo" : "contest"));
 
-   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.05\",\"account\":" + acc
+   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.08\",\"account\":" + acc
                + ",\"orders_enabled\":" + (OrdersEnabled() ? "true" : "false")
                + ",\"algo\":" + (AlgoOn() ? "true" : "false")
                + ",\"positions\":[" + PositionsJson() + "],\"pendings\":[" + PendingsJson()
@@ -516,7 +546,7 @@ void Heartbeat()
    char post[], result[];
    string result_headers;
    StringToCharArray(json, post, 0, StringLen(json), CP_UTF8);
-   string headers = "Content-Type: application/json\r\nAuthorization: Bearer " + API_Key + "\r\n";
+   string headers = "Content-Type: application/json\r\nAuthorization: Bearer " + g_key + "\r\n";
    int res = WebRequest("POST", Heartbeat_URL, headers, 8000, post, result, result_headers);
    if(res != 200) return;                                  // failures stay queued and are reported next time
    failed_json = "";
@@ -532,7 +562,7 @@ void Heartbeat()
       if(k >= 8 && f[0] == "PLACE")
         {
          if(f[2] != _Symbol) continue;
-         PlaceOrder(StringToInteger(f[1]), f[3] == "buy", StringToDouble(f[4]), StringToDouble(f[5]), StringToDouble(f[6]), StringToDouble(f[7]));
+         PlaceOrder(StringToInteger(f[1]), f[3] == "buy", StringToDouble(f[4]), StringToDouble(f[5]), StringToDouble(f[6]), StringToDouble(f[7]), k >= 9 && f[8] == "1");
         }
       else if(k >= 3 && f[0] == "CANCEL")
          CancelOrder((ulong)StringToInteger(f[2]));
