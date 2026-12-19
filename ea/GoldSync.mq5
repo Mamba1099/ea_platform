@@ -4,7 +4,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Your Trading Project"
 #property link      ""
-#property version   "1.12"
+#property version   "1.17"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -14,8 +14,11 @@ input string   API_Key = "";          // Paste EA_API_KEY from the backend's .en
 input string   Server_URL = "http://127.0.0.1:8000/api/ingest"; // Local PC for now
 
 input string   Bulk_URL = "http://127.0.0.1:8000/api/ingest/bulk"; // History backfill endpoint
-input int      Backfill_Days = 60;      // Days of history to send on start (M5/M15/M30/H1). 0 = skip
-input int      Chunk_Size = 300;        // Bars per request while backfilling (max 2000)
+input int      Backfill_Days = 60;      // Days of history to send on start for M15/M30/H1 (used for the MT5 parity check). 0 = skip all backfill
+input int      Backfill_Days_M5 = 365;  // Days of M5 history to send on start. M5 is the source of every chart and backtest; more history = better tests. MT5 sends what it has
+input int      Chunk_Size = 1000;       // Bars per request while backfilling (max 2000)
+input int      Gap_Check_Minutes = 5;   // Every this many minutes the EA asks the server which M5 candles it is missing (PC, internet or server was down) and sends them from MT5. 0 = off
+input int      Gap_Look_Days = 3;       // How many days back the gap check looks (the start-up backfill covers older history)
 input string   Signals_URL = "http://127.0.0.1:8000/api/signals/active"; // Signals from the web app
 input int      Poll_Seconds = 10;       // How often to check for new signals / report the live candle
 input bool     Send_Live_Candle = true; // Also send the still-forming M5 candle so the website shows what MT5 shows
@@ -24,9 +27,12 @@ input bool     Allow_Live_Orders = false;   // MASTER SWITCH. false = this EA ne
 input bool     Allow_Real_Account = false;  // Extra lock: must be true before it may trade a REAL-money account
 input long     Magic = 7770001;             // Identifies the bot's orders
 input int      Max_Slippage_Points = 50;    // Allowed slippage on market orders
-input int      Max_Entry_Drift_Points = 400; // Market-mode orders: refuse if price moved further than this from the signal entry
+input double   Max_Entry_Drift_R = 0.15;    // Market orders: refuse if price already moved this many R (stop distances) the trade's way, so the fill would be worse than the signal price
+input double   Max_Entry_Against_R = 0.50;  // Market orders: refuse if price already moved this many R against the signal (toward the stop)
+input double   Max_Spread_R = 0.10;         // Market orders: refuse if the current spread is wider than this many R
 input int      Max_Open_Orders = 3;         // Hard cap on open positions + pending orders held by the bot
 input color    Level_Color = clrGold;   // Signal level line
+input color    Tracked_Color = clrSilver; // Level line and arrow of a TRACKED signal (recorded and simulated, never traded)
 input color    Buy_Color = clrLime;     // Arrow colour for buy signals
 input color    Sell_Color = clrTomato;  // Arrow colour for sell signals
 
@@ -37,12 +43,18 @@ struct Signal
    bool     is_buy;
    double   level;
    datetime created;   // broker/server time
+   bool     tracked;   // recorded and simulated only: the bot never sends an order for it
   };
 Signal signals[];
 CTrade trade;
 string failed_json = "";   // order failures to report on the next heartbeat
 datetime last_bar_time = 0;
+ENUM_TIMEFRAMES g_tfs[4] = {PERIOD_M5, PERIOD_M15, PERIOD_M30, PERIOD_H1};
+bool     g_need[4] = {false, false, false, false};   // a closed candle whose upload failed: resent until it is accepted
 bool is_backfilling = false;
+datetime g_gap_next = 0;       // when the next gap check is due
+datetime g_gap_key[];          // the start of each missing stretch the EA has tried to repair
+int      g_gap_tries[];        // how often (99 = repaired, or MT5 has nothing there because the market was closed)
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
@@ -172,9 +184,19 @@ void ManagePositions()
 void OnTimer()
   {
    ManagePositions();
+   for(int k = 0; k < 4; k++)                                // retry closed candles that did not upload
+      if(g_need[k])
+        {
+         if(SendBar(_Symbol, g_tfs[k], 1))
+           {
+            g_need[k] = false;
+            SendBar(_Symbol, g_tfs[k], 2);   // best effort: the candle before it
+           }
+        }
    if(Send_Live_Candle) SendBar(_Symbol, PERIOD_M5, 0);   // forming candle; the closed one overwrites it later
    PollSignals();
    Heartbeat();
+   GapCheck();
   }
 
 //+------------------------------------------------------------------+
@@ -191,11 +213,11 @@ void OnTick()
      {
       last_bar_time = current_m5_time;
       
-      // Only send the live closed bars
-      SendBar(_Symbol, PERIOD_M5, 1); 
-      SendBar(_Symbol, PERIOD_M15, 1);
-      SendBar(_Symbol, PERIOD_M30, 1);
-      SendBar(_Symbol, PERIOD_H1, 1);
+      // Closed candles overwrite the forming snapshot. A failed upload is remembered and retried (OnTimer),
+      // otherwise the website would keep the half-finished values of that candle.
+      for(int k = 0; k < 4; k++)
+         if(!SendBar(_Symbol, g_tfs[k], 1)) g_need[k] = true;
+      SendBar(_Symbol, PERIOD_M5, 2);   // cheap safety net: the candle before is sent again (upsert, harmless)
      }
   }
 
@@ -228,6 +250,8 @@ void PollSignals()
       s.is_buy = (StringFind(f[1], "Up") >= 0);
       s.level = StringToDouble(f[2]);
       s.created = (datetime)(StringToInteger(f[3]) + offset);
+      s.tracked = false;
+      if(ArraySize(f) >= 6) { StringTrimRight(f[5]); StringTrimLeft(f[5]); s.tracked = (f[5] == "tracked"); }
       int k = ArraySize(signals);
       ArrayResize(signals, k + 1);
       signals[k] = s;
@@ -248,16 +272,16 @@ string ArrowName(int id) { return "GS_A_" + IntegerToString(id); }
 void DrawLevel(const Signal &s)
   {
    string name = LineName(s.id);
-   string text = StringFormat("Signal #%d  %s limit %.2f", s.id, s.is_buy ? "BUY" : "SELL", s.level);
+   string text = StringFormat("%sSignal #%d  %s limit %.2f", s.tracked ? "TRACKED (not traded)  " : "", s.id, s.is_buy ? "BUY" : "SELL", s.level);
    if(ObjectFind(0, name) < 0)
      {
       ObjectCreate(0, name, OBJ_HLINE, 0, 0, s.level);
-      ObjectSetInteger(0, name, OBJPROP_COLOR, Level_Color);
       ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DASH);
       ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
       ObjectSetInteger(0, name, OBJPROP_BACK, true);
      }
-   ObjectSetDouble(0, name, OBJPROP_PRICE, s.level);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, s.tracked ? Tracked_Color : Level_Color);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, s.tracked ? STYLE_DOT : STYLE_DASH);   ObjectSetDouble(0, name, OBJPROP_PRICE, s.level);
    ObjectSetString(0, name, OBJPROP_TEXT, text);
    ObjectSetString(0, name, OBJPROP_TOOLTIP, text);
   }
@@ -282,11 +306,11 @@ void PlaceArrow(const Signal &s, datetime when, double price)
    string name = ArrowName(s.id);
    if(ObjectFind(0, name) >= 0) return;
    ObjectCreate(0, name, s.is_buy ? OBJ_ARROW_BUY : OBJ_ARROW_SELL, 0, when, price);
-   ObjectSetInteger(0, name, OBJPROP_COLOR, s.is_buy ? Buy_Color : Sell_Color);
-   ObjectSetInteger(0, name, OBJPROP_WIDTH, 3);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, s.tracked ? Tracked_Color : (s.is_buy ? Buy_Color : Sell_Color));
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, s.tracked ? 1 : 3);
    ObjectSetString(0, name, OBJPROP_TOOLTIP,
-                   StringFormat("Signal #%d: price reached %.2f (%s)", s.id, s.level, s.is_buy ? "BUY" : "SELL"));
-   Alert(StringFormat("GoldSync signal #%d: price reached %.2f - %s", s.id, s.level, s.is_buy ? "BUY" : "SELL"));
+                   StringFormat("%sSignal #%d: price reached %.2f (%s)", s.tracked ? "TRACKED (not traded) " : "", s.id, s.level, s.is_buy ? "BUY" : "SELL"));
+   Alert(StringFormat("GoldSync %ssignal #%d: price reached %.2f - %s", s.tracked ? "TRACKED (not traded) " : "", s.id, s.level, s.is_buy ? "BUY" : "SELL"));
   }
 
 // If price already reached the level after the signal was created, mark where it happened.
@@ -345,7 +369,8 @@ bool PostBulk(const string json)
 void SendHistoryBulk(ENUM_TIMEFRAMES tf)
   {
    int minutes = PeriodSeconds(tf) / 60;
-   int want = Backfill_Days * 1440 / minutes;
+   int days = (tf == PERIOD_M5) ? MathMax(Backfill_Days_M5, Backfill_Days) : Backfill_Days;
+   int want = days * 1440 / minutes;
    int chunk = MathMax(50, MathMin(Chunk_Size, 2000));
 
    MqlRates rates[];
@@ -376,12 +401,114 @@ void SendHistoryBulk(ENUM_TIMEFRAMES tf)
   }
 
 //+------------------------------------------------------------------+
+//| Gap filling: send the M5 candles the server does not have        |
+//+------------------------------------------------------------------+
+string GapsUrl()
+  {
+   int p = StringFind(Bulk_URL, "/api/ingest/bulk");
+   return (p >= 0 ? StringSubstr(Bulk_URL, 0, p) : Bulk_URL) + "/api/bars/gaps";
+  }
+
+int GapSlot(const datetime key)
+  {
+   for(int i = 0; i < ArraySize(g_gap_key); i++)
+      if(g_gap_key[i] == key) return i;
+   if(ArraySize(g_gap_key) >= 400) { ArrayResize(g_gap_key, 0); ArrayResize(g_gap_tries, 0); }   // bounded memory
+   int n = ArraySize(g_gap_key);
+   ArrayResize(g_gap_key, n + 1);
+   ArrayResize(g_gap_tries, n + 1);
+   g_gap_key[n] = key;
+   g_gap_tries[n] = 0;
+   return n;
+  }
+
+// Send the M5 candles from..to (broker time, inclusive) marked as a repair. Returns how many were sent, -1 if the server did not accept them.
+int SendM5Range(const datetime from, const datetime to)
+  {
+   if(to < from) return 0;
+   MqlRates rates[];
+   ArraySetAsSeries(rates, false);               // index 0 = oldest
+   int got = CopyRates(_Symbol, PERIOD_M5, from, to, rates);
+   if(got <= 0) return 0;
+   int chunk = MathMax(50, MathMin(Chunk_Size, 2000));
+   for(int start = 0; start < got; start += chunk)
+     {
+      int end = MathMin(start + chunk, got);
+      string json = "{\"source\":\"gapfill\",\"bars\":[";
+      for(int i = start; i < end; i++)
+        {
+         if(i > start) json += ",";
+         json += BarJson(PERIOD_M5, rates[i]);
+        }
+      json += "]}";
+      if(!PostBulk(json)) return -1;
+     }
+   return got;
+  }
+
+// Repair one stretch. A stretch MT5 has no candles for (the market was closed) is given up after 3 tries, because
+// right after a reconnect MT5 may still be downloading that history.
+void RepairStretch(const datetime key, const datetime from, const datetime to)
+  {
+   int slot = GapSlot(key);
+   if(g_gap_tries[slot] >= 3) return;
+   int sent = SendM5Range(from, to);
+   if(sent < 0) return;                          // the server did not accept it: try again at the next check
+   if(sent > 0)
+     {
+      g_gap_tries[slot] = 99;
+      Print("GoldSync gap fill: sent ", sent, " M5 candles of ", _Symbol, " between ", TimeToString(from), " and ", TimeToString(to));
+     }
+   else g_gap_tries[slot]++;
+  }
+
+void GapCheck()
+  {
+   if(Gap_Check_Minutes <= 0 || is_backfilling) return;
+   datetime now = TimeCurrent();
+   if(now < g_gap_next) return;
+   g_gap_next = now + Gap_Check_Minutes * 60;
+
+   char post[], result[];
+   string result_headers;
+   string headers = "Authorization: Bearer " + g_key + "\r\n";
+   string url = GapsUrl() + "?symbol=" + _Symbol + "&days=" + IntegerToString(MathMax(1, MathMin(Gap_Look_Days, 14)));
+   if(WebRequest("GET", url, headers, 5000, post, result, result_headers) != 200)
+     {
+      g_gap_next = now + 60;                      // the server is not reachable: ask again in a minute
+      return;
+     }
+   string lines[];
+   int n = StringSplit(CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8), '\n', lines);
+   datetime mine = iTime(_Symbol, PERIOD_M5, 1); // my newest COMPLETED candle
+   if(mine <= 0) return;
+   for(int i = 0; i < n; i++)
+     {
+      string f[];
+      int k = StringSplit(lines[i], ';', f);
+      if(k < 2) continue;
+      datetime a = (datetime)StringToInteger(f[1]);
+      if(f[0] == "L")
+        {
+         // the tail: the server stopped receiving candles (a long outage), so everything after its newest one is missing
+         if(a > 0 && mine - a > 600)
+            RepairStretch(a, MathMax(a + 300, mine - 14 * 86400), mine);
+        }
+      else if(f[0] == "H" && k >= 3)
+        {
+         datetime b = (datetime)StringToInteger(f[2]);
+         RepairStretch(a, a + 300, b - 300);      // a hole in the middle: the candles after `a` and before `b`
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
 //| Function to format and send a single bar via WebRequest          |
 //+------------------------------------------------------------------+
-void SendBar(string symbol, ENUM_TIMEFRAMES tf, int shift)
+bool SendBar(string symbol, ENUM_TIMEFRAMES tf, int shift)
   {
    MqlRates rates[];
-   if(CopyRates(symbol, tf, shift, 1, rates) <= 0) return;
+   if(CopyRates(symbol, tf, shift, 1, rates) <= 0) return false;
    
    // Format JSON string
    string json = StringFormat(
@@ -400,14 +527,12 @@ void SendBar(string symbol, ENUM_TIMEFRAMES tf, int shift)
    
    int res = WebRequest("POST", Server_URL, headers, 5000, post_data, result, result_headers);
    
-   if(res != 200 && res != -1)
-     {
-      Print("Server responded with code: ", res);
-     }
-   else if(res == -1)
-     {
+   if(res == 200) return true;
+   if(res != -1)
+      Print("Server responded with code: ", res, " (", EnumToString(tf), " shift ", shift, ")");
+   else
       Print("Error -1: WebRequest failed. Check URL whitelist.");
-     }
+   return false;
   }
 //+------------------------------------------------------------------+
 
@@ -549,8 +674,18 @@ void PlaceOrder(const long id, const bool is_buy, double vol, double entry, doub
    if(market)   // market mode: enter now at the current price, unless it already ran away from the signal
      {
       double cur = is_buy ? ask : bid;
-      if(MathAbs(cur - entry) > Max_Entry_Drift_Points * _Point)
-        { AddFailure(id, "price moved " + DoubleToString(MathAbs(cur - entry), _Digits) + " from the signal entry, market entry skipped"); return; }
+      // The signal price is a candle close, which is a BID. Compare the bid with it for both sides so the spread on a buy is
+      // not mistaken for price movement; the spread is limited separately. Everything is measured in R, the stop distance,
+      // because a fixed number of points means a different thing on gold and on Bitcoin.
+      double risk = MathAbs(entry - sl);
+      if(risk <= 0) { AddFailure(id, "the signal has no stop distance, market entry skipped"); return; }
+      double worse = is_buy ? (bid - entry) : (entry - bid);   // > 0: price already moved the trade's way, so the fill is worse
+      if(worse > Max_Entry_Drift_R * risk)
+        { AddFailure(id, "price already moved " + DoubleToString(worse / risk, 2) + "R past the signal price (limit " + DoubleToString(Max_Entry_Drift_R, 2) + "R), market entry skipped"); return; }
+      if(-worse > Max_Entry_Against_R * risk)
+        { AddFailure(id, "price already moved " + DoubleToString(-worse / risk, 2) + "R against the signal (limit " + DoubleToString(Max_Entry_Against_R, 2) + "R), market entry skipped"); return; }
+      if((ask - bid) > Max_Spread_R * risk)
+        { AddFailure(id, "spread " + DoubleToString(ask - bid, _Digits) + " is " + DoubleToString((ask - bid) / risk, 2) + "R (limit " + DoubleToString(Max_Spread_R, 2) + "R), market entry skipped"); return; }
       if(!CheckStops(is_buy, cur, sl, tp, why)) { AddFailure(id, why); return; }
       ok = is_buy ? trade.Buy(vol, _Symbol, 0, sl, tp, comment) : trade.Sell(vol, _Symbol, 0, sl, tp, comment);
      }
@@ -611,7 +746,7 @@ void Heartbeat()
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL ? "real" :
       ((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "demo" : "contest"));
 
-   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.12\",\"account\":" + acc
+   string json = "{\"symbol\":\"" + _Symbol + "\",\"version\":\"1.17\",\"account\":" + acc
                + ",\"orders_enabled\":" + (OrdersEnabled() ? "true" : "false")
                + ",\"algo\":" + (AlgoOn() ? "true" : "false")
                + ",\"positions\":[" + PositionsJson() + "],\"pendings\":[" + PendingsJson()

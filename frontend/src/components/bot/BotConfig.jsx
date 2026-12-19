@@ -8,10 +8,12 @@ export default function BotConfig() {
   const [c, setC] = useState(null);
   const [tps, setTps] = useState(["1", "2", "3"]);
   const [msg, setMsg] = useState("");
+  const [profileInfo, setProfileInfo] = useState({});
 
   useEffect(() => {
     getBot().then((b) => {
-      setC(b.config);
+      setC({ ...b.config, one_campaign: b.config.one_campaign !== false, shadow_tfs: b.config.shadow_tfs ?? [], profiles: b.config.profiles ?? [] });
+      setProfileInfo(b.profiles ?? {});
       setTps([0, 1, 2].map((i) => (b.config.tps[i] != null ? (b.config.tps[i] === 0 ? "run" : String(b.config.tps[i])) : "")));
     }).catch((e) => setMsg(e.message));
   }, []);
@@ -26,8 +28,9 @@ export default function BotConfig() {
       const b = await saveBotCfg({
         live: next.live, confirm_live: next.live, tps: levels, symbols: next.symbols,
         lots: Object.fromEntries(symbols.map((s) => [s, Number(next.lots[s])])),
+        one_campaign: next.one_campaign, shadow_tfs: next.shadow_tfs, profiles: next.profiles,
       });
-      setC(b.config);
+      setC({ ...b.config, one_campaign: b.config.one_campaign !== false, shadow_tfs: b.config.shadow_tfs ?? [], profiles: b.config.profiles ?? [] });
       setMsg("Saved. New signals use these settings.");
     } catch (e) { setMsg(e.message); }
   };
@@ -84,6 +87,43 @@ export default function BotConfig() {
             <input type="number" step="0.01" min="0.01" value={c.lots[s]} onChange={(e) => setC({ ...c, lots: { ...c.lots, [s]: e.target.value } })} className={`${input} mt-1`} />
           </label>
         ))}
+      </div>
+
+      <label className="flex items-start gap-3 bg-slate-900 rounded-lg p-3 border border-slate-700 text-sm">
+        <input type="checkbox" checked={c.one_campaign} onChange={(e) => setC({ ...c, one_campaign: e.target.checked })} className="mt-1 accent-red-500" />
+        <span><span className="font-semibold">One open campaign per pair and side</span>
+          <span className="block text-xs text-slate-500">While a buy (or sell) on a pair is still active, a new signal on the same side is skipped, so correlated signals do not stack.</span></span>
+      </label>
+
+      <div className="bg-slate-900 rounded-lg p-3 border border-slate-700">
+        <p className="text-sm font-semibold">Tracked profile (frozen rules)</p>
+        <p className="text-xs text-slate-500 mb-2">The same engine with its rules pinned, so these records stay comparable while you change your own settings. Every signal is recorded, simulated on the real candles and locked into your records, and no order is ever sent. It follows the H1 external trend.</p>
+        <div className="space-y-2">
+          {Object.entries(profileInfo).map(([k, p]) => {
+            const on = c.profiles.includes(k);
+            return (
+              <button key={k} onClick={() => setC({ ...c, profiles: on ? c.profiles.filter((x) => x !== k) : [...c.profiles, k] })}
+                className={`w-full text-left rounded-lg px-3 py-2 border ${on ? "bg-red-500/15 border-red-500/60" : "bg-slate-900 border-slate-700"}`}>
+                <span className={`text-sm font-semibold ${on ? "text-red-300" : "text-slate-400"}`}>{p.label}{on ? " (tracking)" : ""}</span>
+                <span className="block text-[11px] text-slate-500">{p.about}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="bg-slate-900 rounded-lg p-3 border border-slate-700">
+        <p className="text-sm font-semibold">Track another timeframe in parallel</p>
+        <p className="text-xs text-slate-500 mb-2">The same engine and settings on another timeframe. Its signals are recorded and simulated for the forward test, but never traded. Compare it with the trading timeframe on the Bot page.</p>
+        <div className="flex gap-2">
+          {[["30", "M30"], ["60", "H1"]].map(([t, l]) => {
+            const on = c.shadow_tfs.includes(t);
+            return (
+              <button key={t} onClick={() => setC({ ...c, shadow_tfs: on ? c.shadow_tfs.filter((x) => x !== t) : [...c.shadow_tfs, t] })}
+                className={`flex-1 py-2 rounded-lg text-sm border ${on ? "bg-red-500/15 border-red-500/60 text-red-300" : "bg-slate-900 border-slate-700 text-slate-500"}`}>{l}{on ? " (tracking)" : ""}</button>
+            );
+          })}
+        </div>
       </div>
 
       <button onClick={() => save()} className="w-full bg-red-600 text-white font-semibold py-2 rounded-lg text-sm hover:brightness-110">Save bot settings</button>

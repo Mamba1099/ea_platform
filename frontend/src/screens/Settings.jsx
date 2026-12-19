@@ -37,9 +37,10 @@ export default function SettingsScreen() {
       await saveSimCfg({
         sim_rr: Number(sim.sim_rr), broker_offset_h: Number(sim.broker_offset_h), sim_fill_bars: Math.round(Number(sim.sim_fill_bars)),
         struct_tf: Number(sim.struct_tf), struct_swing: Math.round(Number(sim.struct_swing)),
-        entry_retrace: Number(sim.entry_retrace), entry_wick: Number(sim.entry_wick), entry_buffer: Number(sim.entry_buffer),
+        entry_retrace: Number(sim.entry_retrace), entry_buffer: Number(sim.entry_buffer),
         entry_floor: Number(sim.entry_floor), entry_mode: sim.entry_mode,
         manage_be_r: Number(sim.manage_be_r), manage_trail_start_r: Number(sim.manage_trail_start_r), manage_trail_r: Number(sim.manage_trail_r),
+        sim_entry: sim.sim_entry ?? "confirmed",
       });
       setMsg("Saved. Applies to trades not yet closed.");
     } catch (e) { setMsg(e.message); }
@@ -74,36 +75,65 @@ export default function SettingsScreen() {
         <Card icon={SlidersHorizontal} tone="text-amber-400" title="Strategy & simulation">
           {sim && (
             <div className="space-y-3">
-              {[
-                ["sim_rr", "Take profit (R multiple of the stop distance)"],
-                ["entry_buffer", "Stop buffer beyond the rejection candle (x ATR14)"],
-                ["entry_floor", "Minimum stop distance (x ATR14, 0 = off). Stops tighter than this are widened"],
-                ["manage_be_r", "Move the stop to breakeven after this much profit (R, 0 = off)"],
-                ["manage_trail_start_r", "Start trailing the stop after this much profit (R)"],
-                ["manage_trail_r", "Trail the stop this far behind the best price (R, 0 = off)"],
-                ["entry_retrace", "Min pullback of the last leg before an entry (0 to 1)"],
-                ["entry_wick", "Min rejection wick as a multiple of the candle body"],
-                ["sim_fill_bars", "Limit order expires after (M5 bars)"],
-                ["broker_offset_h", "Broker clock offset from UTC (hours)"],
-              ].map(([k, l]) => (
-                <label key={k} className="block text-xs text-slate-400">{l}
-                  <input type="number" step="0.1" value={sim[k]} onChange={(e) => setSim({ ...sim, [k]: e.target.value })} className={`${input} mt-1`} />
-                </label>
-              ))}
+              <label className="block text-xs text-slate-400">Market structure timeframe
+                <select value={sim.struct_tf} onChange={(e) => setSim({ ...sim, struct_tf: e.target.value })} className={`${input} mt-1`}>
+                  {[["5", "M5"], ["15", "M15"], ["30", "M30"], ["60", "H1"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Entry rule: a confirmed lower high (or higher low) inside the external trend, validated by an external break of structure (a break of a
+                small internal swing is not enough), with the H1 external trend in agreement and at least 1R of room to the previous external extreme.
+                The stop sits beyond that swing.
+              </p>
               <label className="block text-xs text-slate-400">Entry model (Simulate and the bot)
                 <select value={sim.entry_mode} onChange={(e) => setSim({ ...sim, entry_mode: e.target.value })} className={`${input} mt-1`}>
                   <option value="market">Market: enter at the next candle open</option>
                   <option value="limit">Limit: wait for price to return to the entry</option>
                 </select>
               </label>
-              <label className="block text-xs text-slate-400">Market structure timeframe
-                <select value={sim.struct_tf} onChange={(e) => setSim({ ...sim, struct_tf: e.target.value })} className={`${input} mt-1`}>
-                  {[["5", "M5"], ["15", "M15"], ["30", "M30"], ["60", "H1"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              <label className="block text-xs text-slate-400">Simulated entry (Simulate and the saved simulations)
+                <select value={sim.sim_entry ?? "confirmed"} onChange={(e) => setSim({ ...sim, sim_entry: e.target.value })} className={`${input} mt-1`}>
+                  <option value="confirmed">After a confirmation: wait for a structure shift on M5</option>
+                  <option value="immediate">Immediately at the mapped entry (what the bot trades)</option>
                 </select>
               </label>
-              <label className="block text-xs text-slate-400">Swing size (bars each side of a pivot, 1-10)
-                <input type="number" step="1" min="1" max="10" value={sim.struct_swing} onChange={(e) => setSim({ ...sim, struct_swing: e.target.value })} className={`${input} mt-1`} />
-              </label>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Confirmed: after a setup is mapped, the next 60 minutes of M5 candles are watched. The simulated trade starts on the candle after a structure
+                shift (price returns to the zone, then an M5 candle closes back through the move that made the retest), with the same stop. If price reaches the stop first, or nothing forms, there is no trade (0R, not counted). New and saved
+                simulations follow this setting, and the result from entering at once is kept next to each one. Real bot orders are not affected.
+              </p>
+              <div className="rounded-lg border border-slate-700 p-3 space-y-3">
+                <p className="text-xs font-semibold text-slate-300">Trade management</p>
+                {[
+                  ["manage_be_r", "Move the stop to breakeven after this much profit (R, 0 = off)"],
+                  ["manage_trail_start_r", "Start trailing the stop after this much profit (R)"],
+                  ["manage_trail_r", "Trail the stop this far behind the best price (R, 0 = off)"],
+                ].map(([k, l]) => (
+                  <label key={k} className="block text-xs text-slate-400">{l}
+                    <input type="number" step="0.1" value={sim[k]} onChange={(e) => setSim({ ...sim, [k]: e.target.value })} className={`${input} mt-1`} />
+                  </label>
+                ))}
+              </div>
+
+              <details className="rounded-lg border border-slate-700 p-3 group">
+                <summary className="text-xs font-semibold text-slate-300 cursor-pointer select-none">Advanced rules</summary>
+                <p className="text-[11px] text-slate-500 mt-2">These change which entries the main trading line takes, so its earlier results stop matching. Change one at a time and leave it running.</p>
+                <div className="space-y-3 mt-3">
+                  {[
+                    ["entry_buffer", "Stop buffer beyond the confirmed swing (x ATR14)"],
+                    ["entry_floor", "Minimum stop distance (x ATR14, 0 = off). Stops tighter than this are widened"],
+                    ["entry_retrace", "Min pullback of the swing's own leg before an entry (0 to 1)"],
+                    ["sim_fill_bars", "Limit order expires after (M5 bars)"],
+                    ["struct_swing", "Swing size (bars each side of a pivot, 1-10)"],
+                    ["broker_offset_h", "Broker clock offset from UTC (hours)"],
+                  ].map(([k, l]) => (
+                    <label key={k} className="block text-xs text-slate-400">{l}
+                      <input type="number" step={k === "struct_swing" || k === "sim_fill_bars" ? 1 : 0.1} value={sim[k]} onChange={(e) => setSim({ ...sim, [k]: e.target.value })} className={`${input} mt-1`} />
+                    </label>
+                  ))}
+                </div>
+              </details>
+
               <button onClick={saveSim} className="w-full bg-slate-700 text-white py-2 rounded-lg text-sm">Save</button>
               {msg && <p className="text-xs text-slate-400">{msg}</p>}
             </div>

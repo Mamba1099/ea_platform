@@ -33,10 +33,45 @@ def _add_sl_now(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE bot_orders ADD COLUMN sl_now REAL")
 
 
+def _add_slip_r(conn: sqlite3.Connection):
+    """What each fill cost against the signal price, in R (positive = worse)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_orders)")}
+    if "slip_r" not in cols:
+        conn.execute("ALTER TABLE bot_orders ADD COLUMN slip_r REAL")
+
+
+def _add_mapped(conn: sqlite3.Connection):
+    """Every entry the engine mapped, with its simulated outcome, kept so results can be compared over time."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS mapped (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL, profile TEXT NOT NULL DEFAULT '', tf INTEGER NOT NULL,
+            entry_t INTEGER NOT NULL, dir TEXT NOT NULL, trigger TEXT NOT NULL DEFAULT 'rejection',
+            entry REAL, sl REAL, ladder TEXT, version TEXT, source TEXT, first_seen INTEGER,
+            blocked INTEGER NOT NULL DEFAULT 0, blocked_why TEXT, context_json TEXT,
+            result TEXT, r REAL, final INTEGER NOT NULL DEFAULT 0,
+            fill_price REAL, exit_time INTEGER, exit_price REAL, mfe_r REAL, mae_r REAL,
+            engine_result TEXT, engine_r REAL, updated_at INTEGER,
+            UNIQUE (symbol, profile, tf, entry_t, dir, trigger)
+        )""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS mapped_by_line ON mapped (profile, final, entry_t)"
+    )
+
+
+def _add_mapped_leg(conn: sqlite3.Connection):
+    """The previous extreme of each mapped entry (its first target), so the confirmation watch can be replayed on it later."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(mapped)")}
+    if "leg" not in cols:
+        conn.execute("ALTER TABLE mapped ADD COLUMN leg REAL")
+
+
 MIGRATIONS = [
     _drop_barchart_columns,  # 1
     _add_sl_now,  # 2
-    # 3: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN slippage REAL"]
+    _add_slip_r,  # 3
+    _add_mapped,  # 4
+    _add_mapped_leg,  # 5
+    # 6: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN something REAL"]
 ]
 
 

@@ -10,7 +10,9 @@ import config
 
 key = config.get("EA_API_KEY")
 if len(key) < 32:
-    sys.exit("EA_API_KEY in .env is missing or shorter than 32 characters. Start the backend once to generate it.")
+    sys.exit(
+        "EA_API_KEY in .env is missing or shorter than 32 characters. Start the backend once to generate it."
+    )
 d = os.path.join(os.environ["APPDATA"], "MetaQuotes", "Terminal", "Common", "Files")
 os.makedirs(d, exist_ok=True)
 path = os.path.join(d, "goldsync_key.txt")

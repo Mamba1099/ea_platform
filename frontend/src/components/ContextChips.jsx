@@ -33,6 +33,21 @@ export function EntryChips({ ctx }) {
     <div className="flex flex-wrap gap-1.5 mt-2">
       <span className={`text-[11px] border rounded px-1.5 py-0.5 ${cls}`}>{label}</span>
       <span className="text-[11px] border border-slate-600 text-slate-300 rounded px-1.5 py-0.5">{SESSION[ctx.session] ?? ctx.session}</span>
+      {ctx.zone && (
+        <span className={`text-[11px] border rounded px-1.5 py-0.5 ${ctx.zone_ok ? "text-emerald-400 border-emerald-700" : "text-amber-300 border-amber-700"}`} title="Where price is inside the last leg when the entry formed">
+          {ctx.zone === "discount" ? "Discount" : "Premium"} {ctx.depth_pct}%{ctx.zone_ok ? "" : ", poor side"}
+        </span>
+      )}
+      {ctx.room_r != null && (
+        <span className={`text-[11px] border rounded px-1.5 py-0.5 ${ctx.room_r < 1 ? "text-rose-400 border-rose-700" : "text-slate-300 border-slate-600"}`} title={`Distance to the next liquidity level: ${ctx.next_liq?.name}`}>
+          {ctx.room_r}R to {ctx.next_liq?.short}
+        </span>
+      )}
+      {ctx.regime && (
+        <span className={`text-[11px] border rounded px-1.5 py-0.5 ${ctx.regime.trend === "choppy" ? "text-amber-300 border-amber-700" : "text-slate-300 border-slate-600"}`} title={`Efficiency ${ctx.regime.efficiency}, volatility ${ctx.regime.volatility}`}>
+          {ctx.regime.trend}
+        </span>
+      )}
     </div>
   );
 }

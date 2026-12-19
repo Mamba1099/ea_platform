@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { Play, Pause, RotateCcw, SkipForward, StepBack, StepForward, Lock, Loader2, Maximize2, Minimize2, ArrowDown, ArrowUp } from "lucide-react";
+import { Hourglass, Play, Pause, RotateCcw, SkipForward, StepBack, StepForward, Lock, Loader2, Maximize2, Minimize2, ArrowDown, ArrowUp } from "lucide-react";
 import { getAnalyses, getSimCfg, simulate } from "../api";
 import { useStore } from "../store";
 import { useLive } from "../useLive";
@@ -13,6 +13,8 @@ import { EntryChips } from "../components/ContextChips";
 import SignalStrip from "../components/sim/SignalStrip";
 import TradeLadder from "../components/sim/TradeLadder";
 import Timeline from "../components/sim/Timeline";
+import { profileName } from "../profiles";
+import MappedRecords from "../components/MappedRecords";
 
 const TFS = [["M5", 5], ["M15", 15], ["M30", 30], ["H1", 60]];
 const SPEEDS = [[1200, "0.5x"], [600, "1x"], [200, "3x"], [60, "10x"]];
@@ -212,7 +214,7 @@ export default function SimulateScreen() {
       )}
       {busy && <p className="flex items-center gap-2 text-sm text-slate-300"><Loader2 className="animate-spin" size={16} /> Replaying bars…</p>}
       {err && <p className="text-sm text-rose-400 bg-rose-500/10 rounded-lg p-3">{err}</p>}
-      {res?.status === "waiting" && <p className="text-sm text-amber-300 bg-amber-500/10 rounded-lg p-3">{res.reason}. Once the EA syncs candles after that time, reopen this tab.</p>}
+      {res?.status === "waiting" && <p className="text-sm text-amber-300 bg-amber-500/10 rounded-lg p-3">{res.reason}. {res.watch ? "This page updates by itself." : "Once the EA syncs candles after that time, reopen this tab."}</p>}
 
       {res?.bars?.length > 0 && m && (
         <>
@@ -226,6 +228,7 @@ export default function SimulateScreen() {
                   </span>
                   <span className="text-xs text-slate-400">#{simId} · {res.symbol}{t0 ? ` · signal ${clock(t0).slice(0, 11)}` : ""}</span>
                   {res.locked && <span className="inline-flex items-center gap-1 text-[11px] text-slate-400"><Lock size={11} /> locked in record</span>}
+                  {res.profile && <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-red-500/15 text-red-300">{profileName(res.profile)}{res.tf ? ` · M${res.tf}` : ""}</span>}
                 </div>
                 <h2 className="text-base md:text-lg font-bold mt-1.5 leading-snug">{res.setup ?? (sell ? "Sell setup" : "Buy setup")}</h2>
                 <EntryChips ctx={res.context} />
@@ -237,8 +240,17 @@ export default function SimulateScreen() {
               </div>
             </div>
             <p className="text-[13px] md:text-sm text-slate-300 mt-3 border-t border-white/5 pt-2.5 md:pt-3">
-              {done ? story(res) : m.filled ? `${sell ? "Sell" : "Buy"} filled at ${res.entry}. Press play to watch it run, or drag the slider.` : `${sell ? "Sell" : "Buy"} limit placed at ${res.level}. Watching for price to come back to it.`}
+              {done ? story(res) : m.filled ? `${sell ? "Sell" : "Buy"} filled at ${res.entry}. Press play to watch it run, or drag the slider.` : res.watch ? `${sell ? "Sell" : "Buy"} confirmed. Entering on the next candle.` : `${sell ? "Sell" : "Buy"} limit placed at ${res.level}. Watching for price to come back to it.`}
             </p>
+            {res.watch && (
+              <div className="mt-2 text-[12px] text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="inline-flex items-center gap-1 font-semibold text-sky-300"><Hourglass size={12} /> Confirmation entry</span>
+                <span>mapped {res.watch.mapped_entry?.toFixed(2)}</span>
+                {res.watch.kind && <span>{{ choch: "structure shift", rejection: "rejection candle", displacement: "displacement candle", engulf: "engulfing candle" }[res.watch.kind] ?? res.watch.kind} at {res.watch.conf_price?.toFixed(2)}, {res.watch.wait_min} min after the signal</span>}
+                {!res.watch.kind && <span className="capitalize">{res.watch.status}</span>}
+                {res.immediate && <span className="text-slate-500">at once it would have been {res.immediate.outcome === "No Fill" || res.immediate.r == null ? "no trade" : `${res.immediate.r > 0 ? "+" : ""}${res.immediate.r}R`}</span>}
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 lg:grid-cols-3 lg:items-start">
@@ -312,6 +324,12 @@ export default function SimulateScreen() {
               {tab === "terminal" && <Terminal lines={lines} className="h-64 lg:h-80" />}
               {tab === "setup" && (
                 <div className="space-y-3">
+                  {res.profile && res.params && (
+                    <p className="text-xs text-slate-300 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 leading-relaxed">
+                      Scored under the {profileName(res.profile)} profile: {res.params.tps?.length} orders at {res.params.tps?.map((x) => (x === 0 ? "runner" : `${x}R`)).join(", ")}.
+                      Stop to breakeven at {res.params.be_r}R, then trailing {res.params.trail_r}R behind from {res.params.trail_start_r}R. The stop is checked before the target on every candle.
+                    </p>
+                  )}
                   {res.structure ? <StructureCard st={res.structure} /> : <p className="text-sm text-slate-500">This older signal has no structure snapshot.</p>}
                   <p className="text-xs text-slate-500 leading-relaxed">
                     {res.mode === "market" ? "The order is a market order at the open of the first candle after the signal, the same as the bot." : "The order is a limit at the close of the rejection candle and fills when the MT5 price returns to it; it is cancelled if price runs away without touching it."} The stop never moves.
@@ -324,6 +342,8 @@ export default function SimulateScreen() {
           </div>
         </>
       )}
+
+      <MappedRecords off={off} onOpen={(id) => { loadList(); setSimId(id); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
     </div>
   );
 }

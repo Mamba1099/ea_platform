@@ -35,8 +35,10 @@ def get(key: str, default: str = "") -> str:
     f, e = _file.get(key), os.environ.get(key)
     if f and e and f != e and key not in _warned:
         _warned.add(key)
-        print(f"[config] WARNING: {key} in the environment differs from .env. Using .env. "
-              "(A terminal opened before .env changed keeps the old value.)")
+        print(
+            f"[config] WARNING: {key} in the environment differs from .env. Using .env. "
+            "(A terminal opened before .env changed keeps the old value.)"
+        )
     return f or e or default
 
 

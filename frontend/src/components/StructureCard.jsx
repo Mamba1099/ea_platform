@@ -20,8 +20,8 @@ export default function StructureCard({ st }) {
       {seq.length > 0 && (
         <p className="text-xs mt-2 text-slate-300 break-words">
           {seq.map((s, i) => (
-            <span key={i} className={s.valid === false ? "text-slate-500" : ""}>
-              {i > 0 && " → "}{s.label}{s.valid === false ? "?" : ""}
+            <span key={i} className={s.valid === false ? "text-slate-500" : s.valid_by === "internal" ? "text-slate-400" : ""}>
+              {i > 0 && " → "}{s.label}{s.valid === false ? "?" : s.valid_by === "internal" ? "·i" : ""}
             </span>
           ))}
         </p>

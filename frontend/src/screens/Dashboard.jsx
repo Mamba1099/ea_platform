@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Radio, ScanText, Play } from "lucide-react";
 import { getDashboard, getStatus } from "../api";
 import { useLive } from "../useLive";
+import ReviewCard from "../components/ReviewCard";
 
 const Card = ({ children, className = "" }) => (
   <div className={`bg-slate-800 rounded-xl p-4 border border-slate-700 ${className}`}>{children}</div>
@@ -66,6 +67,8 @@ export default function DashboardScreen() {
           </Link>
         ))}
       </div>
+
+      <ReviewCard />
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Stat label="Analyses" value={d?.analyses ?? "-"} />
@@ -136,9 +139,17 @@ export default function DashboardScreen() {
         <Card className="p-0 divide-y divide-slate-700">
           <h2 className="text-sm font-semibold p-4">Data feeds</h2>
           {st?.feeds?.length ? st.feeds.map((f) => (
-            <div key={f.symbol + f.timeframe} className="px-4 py-3 flex justify-between text-sm">
-              <span>{f.symbol} M{f.timeframe}</span>
-              <span className="text-xs text-slate-400">{f.bars} bars · {f.age_s < 5400 ? `${Math.round(f.age_s / 60)}m` : `${(f.age_s / 3600).toFixed(1)}h`} ago</span>
+            <div key={f.symbol + f.timeframe} className="px-4 py-3 text-sm">
+              <div className="flex justify-between">
+                <span>{f.symbol} M{f.timeframe}</span>
+                <span className="text-xs text-slate-400">{f.bars} bars · {f.age_s < 5400 ? `${Math.max(0, Math.round(f.age_s / 60))}m` : `${(f.age_s / 3600).toFixed(1)}h`} ago</span>
+              </div>
+              {f.holes?.length > 0 && (
+                <p className="text-[11px] text-amber-300 mt-1 leading-relaxed">
+                  Missing candles in the last 3 days: {f.holes.map((h) => `${h.from} to ${h.to} (${h.missing})`).join(", ")}. The EA asks MT5 for them every few minutes and
+                  fills them in; one that stays is a stretch MT5 has no data for.
+                </p>
+              )}
             </div>
           )) : <p className="px-4 py-3 text-xs text-slate-500">No bars received yet.</p>}
         </Card>

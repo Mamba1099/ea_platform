@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { RefreshCw, Loader2, ArrowDown, ArrowUp, Radio, Maximize, Minimize } from "lucide-react";
 import { getMarket, getParity, getSymbols, saveSignal } from "../api";
+import ReplayReport from "../components/ReplayReport";
+import { profileName } from "../profiles";
 import { useStore } from "../store";
 import { useLive } from "../useLive";
 import CandleChart from "../components/CandleChart";
@@ -16,11 +18,16 @@ const RESULT = {
   loss: "text-rose-400",
   open: "text-amber-300",
   unknown: "text-slate-400",
+  be: "text-slate-300",
+  nofill: "text-slate-400",
 };
+// The score is the SAME simulation the bot trades under (fill model, spread, take-profit ladder, stop management): R is the average per order
+const resultText = (e) => (e.result === "win" ? `Win +${e.r}R` : e.result === "loss" ? `Loss ${e.r}R` : e.result === "be" ? "Break-even" : e.result === "nofill" ? "Not filled" : e.result === "unknown" ? "No data after" : "Open / active");
 
 export default function Analysis() {
   const nav = useNavigate();
   const [tf, setTf] = useState(null);
+  const [profile, setProfile] = useState(null); // null = the strategy settings; "ext" = the tracked profile's pinned rules
   const [n, setN] = useState("");
   const [atStr, setAtStr] = useState(""); // blank = live
   const [data, setData] = useState(null);
@@ -31,6 +38,9 @@ export default function Analysis() {
   const [symbols, setSymbols] = useState([]);
   const [full, setFull] = useState(false);
   const [focus, setFocus] = useState(null);
+  const [showLevels, setShowLevels] = useState(true);
+  const [showExt, setShowExt] = useState(true);
+  const [showCtx, setShowCtx] = useState(false);
   const [parity, setParity] = useState(null);
   const symbol = useStore((s) => s.symbol);
 
@@ -39,11 +49,11 @@ export default function Analysis() {
   const load = useCallback((quiet = false) => {
     if (!quiet) setBusy(true);
     setErr("");
-    return getMarket({ tf, n: n ? Number(n) : undefined, at, symbol })
+    return getMarket({ tf, n: n ? Number(n) : undefined, at, symbol, profile })
       .then(setData)
       .catch((e) => { setErr(e.message); setData(null); })
       .finally(() => setBusy(false));
-  }, [tf, n, at, symbol]);
+  }, [tf, n, at, symbol, profile]);
 
   useEffect(() => { setSel(null); setFocus(null); load(); }, [load]);
   const loadSyms = () => getSymbols().then(setSymbols).catch(() => {});
@@ -73,7 +83,7 @@ export default function Analysis() {
   const simulate = async (e) => {
     setSaving(e.t);
     try {
-      const r = await saveSignal({ entry_t: e.t, at, tf: data.tf, n: data.n, symbol });
+      const r = await saveSignal({ entry_t: e.t, at, tf: data.tf, n: data.n, symbol, profile });
       useStore.getState().setSimId(r.id);
       nav("/app/simulate");
     } catch (x) { setErr(x.message); } finally { setSaving(null); }
@@ -81,7 +91,7 @@ export default function Analysis() {
 
   const trade = entry && {
     direction: entry.dir, entry: entry.entry, sl: entry.sl, tp: entry.tp, fillIdx: entry.i, exitIdx: entry.exit_i,
-    exitPrice: entry.result === "win" ? entry.tp : entry.result === "loss" ? entry.sl : null,
+    exitPrice: entry.exit_price ?? null,
     r: entry.r, status: entry.result === "open" ? "open" : "closed",
   };
   const stale = data && !atStr && data.age_s > 1800;
@@ -113,12 +123,27 @@ export default function Analysis() {
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 bg-slate-900 border border-slate-800 rounded-xl p-3">
         <div className="flex items-center gap-1">
           {TFS.map(([l, m]) => (
-            <button key={l} onClick={() => setTf(m)}
-              className={`px-3 py-1.5 rounded text-xs font-semibold ${(tf ?? data?.tf) === m ? "bg-blue-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
+            <button key={l} onClick={() => { setProfile(null); setTf(m); }}
+              className={`px-3 py-1.5 rounded text-xs font-semibold ${!profile && (tf ?? data?.tf) === m ? "bg-blue-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
           ))}
         </div>
+        <div className="flex items-center gap-1 sm:border-l sm:border-slate-700 sm:pl-3">
+          {[["ext", "Frozen rules"]].map(([k, l]) => (
+            <button key={k} onClick={() => { setTf(null); setProfile(profile === k ? null : k); }}
+              className={`px-3 py-1.5 rounded text-xs font-semibold ${profile === k ? "bg-red-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
+          ))}
+        </div>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer">
+          <input type="checkbox" checked={showLevels} onChange={(e) => setShowLevels(e.target.checked)} className="accent-amber-500" /> Liquidity levels
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="A swing counts as external when price closed at least 3 ATR away from it">
+          <input type="checkbox" checked={showExt} onChange={(e) => setShowExt(e.target.checked)} className="accent-amber-500" /> External structure
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="Session, premium / discount, room to the next liquidity level and trend or choppy. Descriptive only: none of it blocks an entry">
+          <input type="checkbox" checked={showCtx} onChange={(e) => setShowCtx(e.target.checked)} className="accent-amber-500" /> Context chips
+        </label>
         <label className="flex items-center gap-2 text-xs text-slate-400">Swing
-          <input type="number" min="1" max="10" placeholder={String(data?.n ?? 3)} value={n} onChange={(e) => setN(e.target.value)}
+          <input type="number" min="1" max="10" disabled={!!profile} placeholder={String(data?.n ?? 3)} value={n} onChange={(e) => setN(e.target.value)}
             className="w-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-200" />
         </label>
         <label className="flex items-center gap-2 text-xs text-slate-400">As of
@@ -152,7 +177,7 @@ export default function Analysis() {
                 </button>
               </div>
               <div className={full ? "flex-1 min-h-0" : "h-[60dvh] min-h-[360px] md:h-[64dvh] md:min-h-[460px]"}>
-                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} focus={focus} />
+                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
               </div>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -188,20 +213,33 @@ export default function Analysis() {
 
           {/* entries */}
           <div className="xl:col-span-2 xl:col-start-1 xl:row-start-2 space-y-3 min-w-0">
-            <h2 className="text-sm font-semibold pt-1">Mapped entries ({data.entries.length})</h2>
+            {profile && <ReplayReport key={profile} profile={profile} label={profileName(profile).toLowerCase()} />}
+            <h2 className="text-sm font-semibold pt-1">Mapped entries ({data.entries.length}){profile ? ` · ${profileName(profile)} rules` : ""}</h2>
+            {data.summary?.all?.settled > 0 && (
+              <p className="text-[11px] text-slate-400 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2">
+                Played out in this window: all {data.summary.all.settled} settled entries {data.summary.all.avg_r > 0 ? "+" : ""}{data.summary.all.avg_r}R on average ({data.summary.all.wins} wins, {data.summary.all.losses} losses
+                {data.summary.all.be ? `, ${data.summary.all.be} break-even` : ""}); the {data.summary.passing.settled} that passed the filters (H1 trend agrees, enough room) {data.summary.passing.avg_r > 0 ? "+" : ""}{data.summary.passing.avg_r ?? 0}R. Filtered entries are dimmed below but still played out, so you can see what the filter did.
+              </p>
+            )}
             {!data.entries.length && <p className="text-sm text-slate-500">The strategy found no entry in this window.</p>}
             <div className="grid gap-2 sm:grid-cols-2">
               {[...data.entries].reverse().map((e) => (
-                <div key={e.t} className={`rounded-xl border p-3 text-sm bg-slate-800 ${sel === e.t ? "border-blue-500" : "border-slate-700"}`}>
+                <div key={e.t} className={`rounded-xl border p-3 text-sm bg-slate-800 ${sel === e.t ? "border-blue-500" : "border-slate-700"} ${e.blocked ? "opacity-70" : ""}`}>
                   <div className="flex items-center justify-between gap-2">
                     <span className={`flex items-center gap-1 font-semibold ${e.side === "sell" ? "text-rose-400" : "text-emerald-400"}`}>
                       {e.side === "sell" ? <ArrowDown size={16} /> : <ArrowUp size={16} />}{e.side.toUpperCase()}
                       <span className="text-[11px] font-normal text-slate-400 ml-1">{e.type === "shift" ? "shift" : "continuation"}</span>
                     </span>
-                    <span className={`text-xs font-semibold ${RESULT[e.result]}`}>{e.result === "win" ? `Win +${e.rr}R` : e.result === "loss" ? "Loss -1R" : e.result === "unknown" ? "No data after" : "Open / active"}</span>
+                    <span className={`text-xs font-semibold ${RESULT[e.result]}`}>{resultText(e)}</span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1">{fmt(e.t)} · pullback {Math.round(e.depth * 100)}% of leg</p>
-                  <EntryChips ctx={e.context} />
+                  <EntryChips ctx={showCtx ? e.context : null} />
+                  <div className="flex flex-wrap gap-1 mt-1.5 text-[11px]">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200">{e.side === "sell" ? "Lower high validated by an external break" : "Higher low validated by an external break"}</span>
+                    {e.htf && <span className={`px-1.5 py-0.5 rounded ${e.htf.agree ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/15 text-rose-300"}`}>{({ 15: "M15", 30: "M30", 60: "H1" })[e.htf.tf]} {e.htf.bias === "none" ? "no trend" : e.htf.bias}</span>}
+                    {e.target_r != null && <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200">target {e.target_r}R</span>}
+                  </div>
+                  {e.blocked && <p className="text-[11px] text-amber-300 mt-1">Filtered: {e.blocked_why}</p>}
                   <div className="grid grid-cols-3 gap-2 mt-2 text-xs">
                     <div><p className="text-slate-500">Entry</p><p className="font-semibold">{e.entry.toFixed(2)}</p></div>
                     <div><p className="text-slate-500">Stop</p><p className="font-semibold">{e.sl.toFixed(2)}</p></div>

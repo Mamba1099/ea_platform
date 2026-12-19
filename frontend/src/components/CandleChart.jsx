@@ -55,7 +55,7 @@ const RIGHT_GAP = 4; // empty candle slots kept to the right of the latest candl
  *  followKey  changing it snaps back to the latest candle and keeps following new ones
  *  trackHead  (replay) when the newest candle moves past the right edge, scroll along with it
  */
-export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, focus, followKey, trackHead }) {
+export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, focus, followKey, trackHead, levels, showExt = true }) {
   const box = useRef();
   const [size, setSize] = useState({ w: 800, h: 420 });
   const [hover, setHover] = useState(null); // { x, y }
@@ -199,7 +199,7 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
   const sSpan = (structure?.tf ?? 15) * 60;
   const swingMarks = useMemo(() => {
     if (!structure) return [];
-    return (structure.swings ?? []).filter((sw) => sw.label.length === 2).map((sw) => {
+    return (structure.swings_all ?? structure.swings ?? []).filter((sw) => sw.label.length === 2).map((sw) => {
       let best = -1;
       for (let k = Math.max(0, floorIdx(all, sw.t - 1) + 1); k < all.length && all[k].t < sw.t + sSpan; k++) {
         if (best < 0 || (sw.kind === "H" ? all[k].h > all[best].h : all[k].l < all[best].l)) best = k;
@@ -207,9 +207,15 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
       return { sw, k: best >= 0 ? best : floorIdx(all, sw.t) };
     }).filter((m) => m.k >= 0);
   }, [structure, all, sSpan]);
+  // The trend follows EXTERNAL breaks (drawn bold); the minor internal ones are drawn faintly.
   const eventMarks = useMemo(() => {
     if (!structure) return [];
-    return (structure.events ?? []).map((e) => ({ e, k1: floorIdx(all, e.t), k0: Math.max(floorIdx(all, e.level_t ?? e.t), 0) })).filter((m) => m.k1 >= 0);
+    const src = [...(structure.events_all ?? []).map((e) => ({ ...e, faint: true })), ...(structure.ext_events ?? []).map((e) => ({ ...e, faint: false }))];
+    return src.map((e) => ({ e, k1: floorIdx(all, e.t), k0: Math.max(floorIdx(all, e.level_t ?? e.t), 0) })).filter((m) => m.k1 >= 0);
+  }, [structure, all]);
+  const extMarks = useMemo(() => {
+    if (!structure?.ext_swings?.length) return [];
+    return structure.ext_swings.map((s) => ({ s, k: floorIdx(all, s.t) })).filter((m) => m.k >= 0);
   }, [structure, all]);
 
   if (!len) return <div ref={box} className="w-full h-full" />;
@@ -321,6 +327,14 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
             );
           })}
 
+          {/* liquidity levels: previous day / week, sessions, equal highs and lows */}
+          {levels?.filter((l) => l.price >= lo && l.price <= hi).map((l, n) => (
+            <g key={`lv${n}`}>
+              <line x1={0} x2={plotW} y1={y(l.price)} y2={y(l.price)} stroke={l.kind === "high" ? "#f59e0b" : "#38bdf8"} strokeWidth={1} strokeDasharray="7 5" opacity={0.5} />
+              {!small && <text x={4} y={y(l.price) - 3} fill={l.kind === "high" ? "#fbbf24" : "#7dd3fc"} fontSize={9} fontWeight={600}>{l.short}</text>}
+            </g>
+          ))}
+
           {/* market structure */}
           {structure && (
             <g>
@@ -330,12 +344,20 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
                   {!small && !(filled && Math.abs(y(prot.price) - y(trade.sl)) < 16) && <text x={plotW - 6} y={y(prot.price) - 4} fill="#e879f9" fontSize={10} textAnchor="end">protected {structure.bias === "bearish" ? "high" : "low"}</text>}
                 </g>
               )}
+              {showExt && extMarks.length > 1 && (
+                <g>
+                  <polyline fill="none" stroke="#fbbf24" strokeWidth={1.2} opacity={0.55}
+                    points={extMarks.filter(({ k }) => k >= i0 - 60 && k <= i1 + 60).map(({ s, k }) => `${x(k)},${y(s.price)}`).join(" ")} />
+                  {extMarks.filter(({ k }) => k >= i0 && k <= i1).map(({ s, k }, n) => <circle key={`x${n}`} cx={x(k)} cy={y(s.price)} r={2.8} fill="#0f172a" stroke="#fbbf24" strokeWidth={1.2} />)}
+                </g>
+              )}
               {eventMarks.filter(({ k0, k1 }) => k1 >= i0 && k0 <= i1).map(({ e, k0, k1 }, n) => {
                 const col = e.kind === "MSS" ? "#e879f9" : "#38bdf8";
+                const faint = e.faint;
                 return (
-                  <g key={`e${n}`}>
-                    <line x1={x(k0)} x2={x(k1)} y1={y(e.level)} y2={y(e.level)} stroke={col} strokeWidth={e.kind === "MSS" ? 1.6 : 1} strokeDasharray={e.kind === "MSS" ? "" : "4 3"} />
-                    <text x={(x(k0) + x(k1)) / 2} y={e.dir === "down" ? y(e.level) + 11 : y(e.level) - 4} fill={col} fontSize={small ? 9 : 10} fontWeight={700} textAnchor="middle">{e.kind}</text>
+                  <g key={`e${n}`} opacity={faint ? 0.38 : 1}>
+                    <line x1={x(k0)} x2={x(k1)} y1={y(e.level)} y2={y(e.level)} stroke={col} strokeWidth={faint ? 0.8 : e.kind === "MSS" ? 1.8 : 1.3} strokeDasharray={faint || e.kind !== "MSS" ? "3 3" : ""} />
+                    <text x={(x(k0) + x(k1)) / 2} y={e.dir === "down" ? y(e.level) + 11 : y(e.level) - 4} fill={col} fontSize={small ? 8 : faint ? 9 : 10} fontWeight={faint ? 500 : 800} textAnchor="middle">{faint ? `i${e.kind}` : e.kind}</text>
                   </g>
                 );
               })}
@@ -344,8 +366,9 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
                 if (sw.valid === false) // no break of structure before it: just a dot, not a labelled swing
                   return <circle key={`s${n}`} cx={x(k)} cy={hi_ ? y(all[k].h) - 5 : y(all[k].l) + 5} r={2.5} fill="#475569" />;
                 const col = sw.label === "HH" || sw.label === "HL" ? "#34d399" : "#fb7185";
+                const weak = sw.valid_by === "internal"; // confirmed only by a small internal break: drawn faint, never anchors an entry
                 return (
-                  <text key={`s${n}`} x={x(k)} y={hi_ ? y(all[k].h) - 6 : y(all[k].l) + 14} fill={col} fontSize={small ? 9 : 10} fontWeight={700} textAnchor="middle">{sw.label}</text>
+                  <text key={`s${n}`} x={x(k)} y={hi_ ? y(all[k].h) - 6 : y(all[k].l) + 14} fill={col} opacity={weak ? 0.42 : 1} fontSize={small ? 9 : 10} fontWeight={weak ? 500 : 700} textAnchor="middle">{sw.label}{weak ? "·i" : ""}</text>
                 );
               })}
             </g>

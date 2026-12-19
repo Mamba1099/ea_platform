@@ -26,7 +26,6 @@ Other conservative assumptions:
     otherwise atr_mult * ATR(14) of the bars before the signal.
 """
 
-
 RUNNER = 50.0  # a take-profit level at or above this means "no target": only the (trailing) stop ends that order
 
 
@@ -214,7 +213,10 @@ def simulate(
             "i": fill_i,
             "t": fb["time"],
             "msg": f"ATR(14)={atr:.2f}  1R={risk:.2f}  SL {sl:.2f}  TP "
-            + " / ".join("runner (no target)" if r >= RUNNER else f"{tp_of[r]:.2f} ({r:g}R)" for r in levels),
+            + " / ".join(
+                "runner (no target)" if r >= RUNNER else f"{tp_of[r]:.2f} ({r:g}R)"
+                for r in levels
+            ),
         }
     )
 
@@ -253,15 +255,29 @@ def simulate(
             kind = "Win" if r_sl > 0.05 else "Loss" if r_sl < -0.05 else "Break-even"
             for r in levels:
                 if r not in done:
-                    done[r] = {"outcome": kind, "r": round(r_sl, 2), "idx": i, "price": sl}
+                    done[r] = {
+                        "outcome": kind,
+                        "r": round(r_sl, 2),
+                        "idx": i,
+                        "price": sl,
+                    }
             both = (
                 " (a target was also touched in the same bar - stop assumed first)"
                 if hits
                 else ""
             )
-            label = "Stop Loss" if sl == sl0 else "Stop" + (" (breakeven)" if kind == "Break-even" else " (trailing)")
+            label = (
+                "Stop Loss"
+                if sl == sl0
+                else "Stop"
+                + (" (breakeven)" if kind == "Break-even" else " (trailing)")
+            )
             ev.append(
-                {"i": i, "t": b["time"], "msg": f"{label} hit at {sl:.2f}, {r_sl:+.2f}R{both}"}
+                {
+                    "i": i,
+                    "t": b["time"],
+                    "msg": f"{label} hit at {sl:.2f}, {r_sl:+.2f}R{both}",
+                }
             )
         else:
             for r in hits:
@@ -287,17 +303,33 @@ def simulate(
             if be_r and not be_done and prof >= be_r:
                 be_done = True
                 new_sl = entry
-                ev.append({"i": i, "t": b["time"], "msg": f"Price moved +{be_r:g}R: stop moved to breakeven at {entry:.2f}"})
+                ev.append(
+                    {
+                        "i": i,
+                        "t": b["time"],
+                        "msg": f"Price moved +{be_r:g}R: stop moved to breakeven at {entry:.2f}",
+                    }
+                )
                 sl_path.append({"idx": i, "sl": round(entry, 2)})
                 sl, last_logged_sl = entry, entry
-            if trail_r and prof >= (trail_start_r if trail_start_r is not None else (be_r or 0)):
-                cand = (best_px - trail_r * risk) if long else (best_px + trail_r * risk)
+            if trail_r and prof >= (
+                trail_start_r if trail_start_r is not None else (be_r or 0)
+            ):
+                cand = (
+                    (best_px - trail_r * risk) if long else (best_px + trail_r * risk)
+                )
                 if (cand > sl) if long else (cand < sl):
                     sl = cand
                     sl_path.append({"idx": i, "sl": round(sl, 2)})
                     if abs(sl - last_logged_sl) >= 0.25 * risk:
                         last_logged_sl = sl
-                        ev.append({"i": i, "t": b["time"], "msg": f"Trailing stop moved to {sl:.2f} ({((sl - entry) if long else (entry - sl)) / risk:+.2f}R locked)"})
+                        ev.append(
+                            {
+                                "i": i,
+                                "t": b["time"],
+                                "msg": f"Trailing stop moved to {sl:.2f} ({((sl - entry) if long else (entry - sl)) / risk:+.2f}R locked)",
+                            }
+                        )
         if i > fill_i and not hit_sl:
             best_r = max(best_r, fav / risk)
             while best_r >= milestone and milestone < rr:
@@ -361,7 +393,9 @@ def simulate(
         return {**res, "status": "open", "sl_now": round(sl, 2)}
     idxs = [done[r]["idx"] for r in levels]
     end = max(idxs)
-    if tps:  # headline = average R per order of the ladder (what the bot's orders earned together)
+    if (
+        tps
+    ):  # headline = average R per order of the ladder (what the bot's orders earned together)
         r_avg = round(res["total_r"] / len(tps), 2)
     else:
         r_avg = done[rr]["r"]

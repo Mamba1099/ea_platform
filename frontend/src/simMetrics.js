@@ -42,6 +42,7 @@ export function story(res) {
   if (!res) return "";
   const sell = res.direction === "Reversal Down";
   const side = sell ? "Sell" : "Buy";
+  if (res.status === "no_fill" && res.watch) return `The setup was ${res.watch.status}: ${res.watch.why} Entering at once would have given ${res.immediate?.outcome === "No Fill" || res.immediate?.r == null ? "no trade" : `${res.immediate.r > 0 ? "+" : ""}${res.immediate.r}R`}.`;
   if (res.status === "no_fill") return `Price never came back to ${res.level} within the order window, so no trade was taken.`;
   if (res.status === "pending") return `The ${side.toLowerCase()} limit at ${res.level} is still waiting and the data has run out.`;
   if (res.fill_idx == null) return "";
@@ -66,6 +67,9 @@ export function story(res) {
 
 // classify a simulator log line for the timeline
 export function kind(msg) {
+  if (/^CONFIRMED/.test(msg)) return ["Confirmed", "bg-emerald-500", "text-emerald-300"];
+  if (/^CANCELLED/.test(msg)) return ["Cancelled", "bg-rose-500", "text-rose-300"];
+  if (/^Setup mapped/.test(msg)) return ["Mapped", "bg-sky-500", "text-sky-300"];
   if (/Take Profit/i.test(msg)) return ["Target hit", "bg-emerald-500", "text-emerald-400"];
   if (/Stop Loss/i.test(msg)) return ["Stop hit", "bg-rose-500", "text-rose-400"];
   if (/closed at/i.test(msg)) return ["Closed", "bg-slate-300", "text-slate-100"];

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { LineChart, Play, Plug, Settings as Cog, Square, TerminalSquare } from "lucide-react";
-import { getBot, getBotLog, getSymbols, saveBotCfg, startBot, stopBot } from "../api";
+import { downloadRecords, getBot, getBotLog, getForward, getSymbols, saveBotCfg, startBot, stopBot } from "../api";
 import { useLive } from "../useLive";
 import bg from "../assets/bot-bg.jpg";
 import BotMark from "../components/bot/BotMark";
 import Mt5Panel from "../components/bot/Mt5Panel";
+import WatchCard from "../components/bot/WatchCard";
 
 const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
 const LEVEL = {
@@ -29,6 +30,13 @@ const CHIP = {
   dry: "bg-violet-500/15 text-violet-300",
 };
 
+const VERDICT = {
+  collecting: { label: "COLLECTING", box: "border-slate-700 bg-slate-900/60 text-slate-300" },
+  undecided: { label: "UNDECIDED", box: "border-amber-700/60 bg-amber-950/30 text-amber-200" },
+  pass: { label: "PASSED", box: "border-emerald-700/60 bg-emerald-950/30 text-emerald-200" },
+  fail: { label: "FAILED", box: "border-rose-700/60 bg-rose-950/30 text-rose-200" },
+};
+
 export default function BotScreen() {
   const [bot, setBot] = useState(null);
   const [symbols, setSymbols] = useState([]);
@@ -37,6 +45,7 @@ export default function BotScreen() {
   const [showTerm, setShowTerm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [fwd, setFwd] = useState(null);
   const lastId = useRef(0);
   const termBox = useRef();
 
@@ -52,6 +61,9 @@ export default function BotScreen() {
     }).catch(() => {});
   }, []);
   useEffect(() => { loadStatus(); loadLog(); getSymbols().then(setSymbols).catch(() => {}); }, [loadStatus, loadLog]);
+  const loadFwd = useCallback(() => { getForward().then(setFwd).catch(() => {}); }, []);
+  useEffect(() => { loadFwd(); }, [loadFwd]);
+  useLive(loadFwd, 30000);
   useLive(loadStatus, 3000);
   useLive(loadLog, 2000);
   // keep the newest line in view by scrolling the terminal itself, never the page
@@ -81,7 +93,7 @@ export default function BotScreen() {
     const c = bot.config;
     const next = c.symbols.includes(sym) ? c.symbols.filter((x) => x !== sym) : [...c.symbols, sym];
     if (!next.length) { setErr("Keep at least one pair enabled"); return; }
-    try { setBot(await saveBotCfg({ live: c.live, tps: c.tps, symbols: next, lots: c.lots })); setErr(""); } catch (e) { setErr(e.message); }
+    try { setBot(await saveBotCfg({ live: c.live, tps: c.tps, symbols: next, lots: c.lots, one_campaign: c.one_campaign ?? true, shadow_tfs: c.shadow_tfs ?? [], profiles: c.profiles ?? [] })); setErr(""); } catch (e) { setErr(e.message); }
   };
   const glowText = { textShadow: "0 0 6px rgba(255,255,255,0.9), 0 0 20px rgba(239,68,68,0.85)" };
   const redGlow = running ? "shadow-[0_0_34px_rgba(239,68,68,0.65)]" : "shadow-[0_0_14px_rgba(239,68,68,0.25)]";
@@ -194,6 +206,46 @@ export default function BotScreen() {
           </div>
         </section>
       )}
+
+      {/* mapped setups: Telegram alerts and the confirmation watch */}
+      <WatchCard />
+
+      {/* forward test: what the strategy really did, per timeframe */}
+      <section className="rounded-2xl border border-red-900/60 bg-black/50 p-3 md:p-4">
+        <h3 className="text-sm font-semibold">Forward test</h3>
+        <div className="flex items-start justify-between gap-2 mb-2">
+        <p className="text-[11px] text-slate-500">Every recorded signal with a finished outcome, scored by the simulator under the bot's rules. R is the average per order. A result is only meaningful once it has about {fwd?.need ?? 800} trades. The verdict follows fixed rules (30 trades before any reading, a fail from 150, a pass from 200 only if positive in both halves and on both pairs). It never changes any setting by itself.</p>
+        <button onClick={() => downloadRecords().catch((e) => setErr(e.message))} className="flex-none rounded-lg border border-red-600/70 px-3 py-1.5 text-[11px] font-semibold text-red-300 hover:bg-red-950/50">Download records (CSV)</button>
+        </div>
+        {!fwd?.groups?.length && <p className="text-xs text-slate-500">No finished signals yet. They appear here after the signal's trade closes.</p>}
+        <div className="space-y-1.5">
+          {(fwd?.groups ?? []).map((g) => (
+            <div key={`${g.tf}-${g.kind}`} className="bg-slate-950/60 rounded-lg px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200">{g.profile_label ?? `M${g.tf} line`} <span className="font-normal text-slate-500">· {g.profile_label ? `M${g.tf} · frozen rules · ${g.kind}` : g.kind}</span></span>
+                <span className={`font-semibold ${g.avg_r > 0 ? "text-emerald-400" : g.avg_r < 0 ? "text-rose-400" : "text-slate-300"}`}>{g.avg_r > 0 ? "+" : ""}{g.avg_r}R{g.ci != null ? ` ±${g.ci}` : ""}</span>
+              </div>
+              <p className="text-slate-500 mt-0.5">{g.n} trades · {Math.round(g.win * 100)}% wins · total {g.sum_r > 0 ? "+" : ""}{g.sum_r}R · {Math.min(100, Math.round((g.n / (fwd?.need || 800)) * 100))}% of the sample needed</p>
+              {g.verdict && (
+                <div className={`mt-1.5 rounded-md border px-2 py-1.5 ${VERDICT[g.verdict.state]?.box ?? ""}`}>
+                  <p><span className="font-semibold">{VERDICT[g.verdict.state]?.label ?? g.verdict.state}</span> <span className="opacity-90">{g.verdict.text}</span></p>
+                  {g.verdict.checks?.length > 0 && (
+                    <ul className="mt-1 space-y-0.5 text-[11px] opacity-90">
+                      {g.verdict.checks.map((c) => (
+                        <li key={c.name}>{c.ok ? "✓" : "✗"} {c.name} <span className="opacity-70">({c.detail})</span></li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+        {bot?.slippage?.n > 0 && (
+          <p className="text-[11px] text-slate-500 mt-2">Fills so far ({bot.slippage.n}): average {bot.slippage.avg_r > 0 ? "+" : ""}{bot.slippage.avg_r}R against the signal price (worst {bot.slippage.worst_r > 0 ? "+" : ""}{bot.slippage.worst_r}R)
+            {bot.slippage.sim_avg_r != null ? `; the simulator assumed ${bot.slippage.sim_avg_r > 0 ? "+" : ""}${bot.slippage.sim_avg_r}R` : ""}. Positive means worse than the signal.</p>
+        )}
+      </section>
 
       {/* the bot's orders */}
       <section className="rounded-2xl border border-red-900/60 bg-black/50 p-3 md:p-4">
