@@ -41,7 +41,7 @@ export default function WatchCard() {
       <div className="flex items-center gap-2"><BellRing size={16} className="text-red-400" /><h3 className="text-sm font-semibold">Alerts and confirmation watch</h3></div>
       <p className="text-[11px] text-slate-500 leading-relaxed">
         A mapped setup is a place to look, not an entry. When the trading line maps one you get a Telegram message, then the next {d?.rules?.window ? d.rules.window * 5 : 60} minutes of M5 candles are
-        watched for a structure shift back in the trade direction (an M5 close back through the move that made the retest). If price reaches the stop first, the setup is cancelled. Confirmed entries are <b className="text-slate-300">tracked only</b>: the bot still trades the immediate entry.
+        watched for a structure shift back in the trade direction (an M5 close back through the move that made the retest). If price reaches the stop first, the setup is cancelled. A confirmed setup <b className="text-slate-300">is the entry</b>: the bot places its orders on the next candle (when it is running), and Simulate and every record use the same entry.
       </p>
 
       {tg && (
@@ -84,9 +84,9 @@ export default function WatchCard() {
 
       {cmp?.paired > 0 && (
         <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2.5 text-xs space-y-1">
-          <p className="font-semibold text-slate-200">The same {cmp.paired} signals, two ways to enter</p>
-          <p className="text-slate-400">Immediately (what the bot does): {cmp.immediate.n} trades, <b className="text-slate-200">{sign(cmp.immediate.sum_r)}{cmp.immediate.sum_r}R</b>{cmp.immediate.avg_r != null && ` (${sign(cmp.immediate.avg_r)}${cmp.immediate.avg_r}R each ±${cmp.immediate.ci ?? "?"})`}</p>
-          <p className="text-slate-400">After a confirmation candle: {cmp.confirmed.n} trades, <b className="text-slate-200">{sign(cmp.confirmed.sum_r)}{cmp.confirmed.sum_r}R</b>{cmp.confirmed.avg_r != null && ` (${sign(cmp.confirmed.avg_r)}${cmp.confirmed.avg_r}R each ±${cmp.confirmed.ci ?? "?"})`}</p>
+          <p className="font-semibold text-slate-200">The same {cmp.paired} signals, entered two ways (the second is the strategy)</p>
+          <p className="text-slate-400">Immediately at the mapped price (no longer traded): {cmp.immediate.n} trades, <b className="text-slate-200">{sign(cmp.immediate.sum_r)}{cmp.immediate.sum_r}R</b>{cmp.immediate.avg_r != null && ` (${sign(cmp.immediate.avg_r)}${cmp.immediate.avg_r}R each ±${cmp.immediate.ci ?? "?"})`}</p>
+          <p className="text-slate-400">After the confirmation (the strategy): {cmp.confirmed.n} trades, <b className="text-slate-200">{sign(cmp.confirmed.sum_r)}{cmp.confirmed.sum_r}R</b>{cmp.confirmed.avg_r != null && ` (${sign(cmp.confirmed.avg_r)}${cmp.confirmed.avg_r}R each ±${cmp.confirmed.ci ?? "?"})`}</p>
           <p className="text-slate-500">Cancelled {cmp.cancelled.n} (entering at once scored {sign(cmp.cancelled.immediate_sum_r)}{cmp.cancelled.immediate_sum_r}R on them) · expired {cmp.expired.n} ({sign(cmp.expired.immediate_sum_r)}{cmp.expired.immediate_sum_r}R at once).
             {" "}By form: {["choch", "displacement", "rejection", "engulf"].filter((k) => cmp.by_kind?.[k]?.n).map((k) => `${{ choch: "structure shift", displacement: "displacement", rejection: "rejection", engulf: "engulfing" }[k]} ${cmp.by_kind[k].n} trades, ${sign(cmp.by_kind[k].avg_r)}${cmp.by_kind[k].avg_r}R`).join(" · ") || "none yet"}.</p>
           <p className="text-[11px] text-slate-600">Under about 100 signals these differences are inside the margin of error. Do not switch the bot on one good week.</p>

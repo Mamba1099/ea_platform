@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import { getAnalyses } from "../api";
 import { useStore } from "../store";
 import { useLive } from "../useLive";
-import { profileTag } from "../profiles";
 
 /** Compact record of every saved signal: when, pair, side, entry, result. Tap one to audit its replay. */
 export default function HistoryList() {
@@ -28,7 +27,6 @@ export default function HistoryList() {
             <span className="text-slate-500 w-20 flex-none">{new Date(a.created_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} {new Date(a.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</span>
             <span className="font-semibold text-slate-300 w-8 flex-none">{sym}</span>
             <span className={`font-bold w-9 flex-none ${sell ? "text-rose-400" : "text-emerald-400"}`}>{sell ? "SELL" : "BUY"}</span>
-            {a.result.profile && <span className="text-[10px] font-bold text-red-300 flex-none">{profileTag(a.result.profile)}</span>}
             <span className="text-slate-400 flex-1 truncate">{a.result.level}</span>
             <span className={`font-semibold text-right ${a.outcome === "Win" ? "text-emerald-400" : a.outcome === "Loss" ? "text-rose-400" : "text-slate-500"}`}>
               {a.outcome ? (a.outcome === "No Fill" ? "No fill" : `${a.r > 0 ? "+" : ""}${a.r}R`) : "open"}

@@ -15,6 +15,7 @@ from pydantic import BaseModel
 import config
 import migrations
 import notify
+import strategy
 import watch as watchmod
 from sim import simulate
 from structure import (
@@ -28,8 +29,8 @@ from structure import (
 
 import context as mkt
 
-# Bump this whenever a strategy rule or a profile rule changes, so every saved signal says which rules produced it.
-STRATEGY_VERSION = "2026.12.16-e"  # a lower high / higher low must be confirmed by an EXTERNAL break (not a small internal one)
+# Bump this whenever a strategy rule changes (strategy.py, structure.py, watch.py), so every saved signal says which rules produced it.
+STRATEGY_VERSION = "2026.12.20-one"  # ONE strategy: external-validated LH/HL setup + M5 structure-shift confirmation + market entry
 
 # The API explorer (/docs) is off unless ENABLE_DOCS=1 in .env
 _docs = config.flag("ENABLE_DOCS")
@@ -512,17 +513,22 @@ def status():
 @app.get("/api/signals/active", response_class=PlainTextResponse)
 def active_signals(authorization: str = Header(None)):
     """Plain-text feed for the MT5 EA (same API key as /api/ingest).
-    One line per signal still waiting to be simulated: id;direction;level;created_utc;symbol;kind
-    kind is "tracked" for a signal that is only recorded and simulated (shadow orders, never traded), else "".
+    One line per CONFIRMED signal whose simulation is still running: id;direction;level;created_utc;symbol;kind
+    `level` is the confirmed entry price. kind is "tracked" for a confirmed signal the bot did not trade, else "".
+    A setup that is only being watched is not drawn: it is not an entry yet (Telegram tells you about it).
     """
     if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
     cutoff = int(time.time()) - 2 * 86400
+    off = int(float(sim_cfg()["broker_offset_h"]) * 3600)
     conn = db_connect()
+    conf = {
+        (w[0], w[1], w[2]): w[3]
+        for w in conn.execute("SELECT symbol, signal_t, side, conf_price FROM watch WHERE status='confirmed' AND created_at>=?", (cutoff,))
+    }  # fmt: skip
     rows = conn.execute(
         """SELECT a.id, a.signal, a.result_json, a.created_at,
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id = a.id AND o.status = 'shadow'),
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id = a.id AND o.status != 'shadow')
+                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id = a.id AND o.status IN ('queued','sent','pending','open','closed'))
            FROM analyses a
            LEFT JOIN trades t ON t.analysis_id = a.id
            WHERE a.signal IS NOT NULL AND t.id IS NULL AND a.created_at >= ?
@@ -531,12 +537,13 @@ def active_signals(authorization: str = Header(None)):
     ).fetchall()
     conn.close()
     out = []
-    for i, sig, rj, t, n_shadow, n_real in rows:
+    for i, sig, rj, t, n_traded in rows:
         j = json.loads(rj)
-        kind = "tracked" if n_shadow and not n_real else ""
-        out.append(
-            f"{i};{sig};{j['level']};{t};{j.get('symbol') or DEFAULT_SYMBOL};{kind}"
-        )
+        sym = j.get("symbol") or DEFAULT_SYMBOL
+        price = conf.get((sym, t + off, "buy" if sig == "Reversal Up" else "sell"))
+        if price is None:
+            continue
+        out.append(f"{i};{sig};{price};{t};{sym};{'' if n_traded else 'tracked'}")
     return "\n".join(out)
 
 
@@ -587,64 +594,50 @@ _REAL_CACHE: dict = {}
 
 
 def _real_one(
-    e: dict, m5: list, m5_times: list, bar_t: list, tf: int, cfg: dict, point: float
+    e: dict, m5: list, m5_times: list, bar_t: list, tf: int, cfg: dict, point: float, atr15: float
 ) -> tuple[dict, bool]:
-    """Replay one mapped entry with the simulator under the bot's own rules. Returns (fields, final)."""
+    """Score one mapped entry with THE strategy (strategy.py): a setup is not an entry until the watch confirms it. Returns
+    (fields, final). Still being watched or still running = open; cancelled or expired = "nofill" (no trade, 0R)."""
     t_close = e["t"] + tf * 60
     k = bisect_left(m5_times, t_close)
-    before, after = m5[max(0, k - 30) : k], m5[k : k + 2500]
-    if len(before) < 15:
+    if len(m5[max(0, k - 30) : k]) < 15:
         return {"result": "unknown", "r": None, "exit_i": None, "_known": t_close}, True
+    after = m5[k : k + 2500]
     if not after:
         return {"result": "open", "r": None, "exit_i": None}, False
     if after[0]["time"] - t_close > 1800:  # candles are missing right after the entry
+        return {"result": "unknown", "r": None, "exit_i": None, "_known": after[0]["time"]}, True
+    c = strategy.confirm_trade(
+        m5, m5_times, e["side"], e["entry"], e["sl"], e["leg_extreme"], atr15, t_close, m5_times[-1] + 300, point,
+        int(float(cfg["sim_fill_bars"])), float(cfg["sim_rr"]), manage_args(cfg),
+    )  # fmt: skip
+    ev, res = c["ev"], c["res"]
+    if ev["status"] == "watching":
+        return {"result": "open", "r": None, "exit_i": None, "watch": "watching"}, False
+    if ev["status"] in ("cancelled", "expired"):
+        n = max(1, min(ev.get("checked") or 1, len(c["wafter"])))
         return {
-            "result": "unknown",
-            "r": None,
-            "exit_i": None,
-            "_known": after[0]["time"],
-        }, True
-    res = simulate(
-        before,
-        after,
-        e["dir"],
-        e["entry"],
-        1.0,
-        float(cfg["sim_rr"]),
-        point,
-        int(float(cfg["sim_fill_bars"])),
-        e["sl"],
-        cfg["entry_mode"],
-        sim_tps(e.get("ladder")),
-        **manage_args(cfg),
-    )
+            "result": "nofill", "r": 0.0, "exit_i": None, "watch": ev["status"],
+            "_known": c["wafter"][n - 1]["time"] if c["wafter"] else t_close,
+        }, True  # fmt: skip
+    got = {"watch": "confirmed", "confirm_kind": ev["kind"], "confirm_t": ev["time"], "confirm_price": ev["price"]}
+    if res is None or res["status"] not in ("closed", "no_fill"):
+        return {"result": "open", "r": None, "exit_i": None, **got}, False
     if res["status"] == "no_fill":
-        return {
-            "result": "nofill",
-            "r": 0.0,
-            "exit_i": None,
-            "_known": res["exit_time"],
-        }, True
-    if res["status"] != "closed":
-        return {"result": "open", "r": None, "exit_i": None}, False
+        return {"result": "nofill", "r": 0.0, "exit_i": None, **got, "_known": res["exit_time"]}, True
     r = res["r"]
     # how far the trade ran for it and against it before it ended, in R (M5 candles, so approximate)
     risk, long = abs(res["entry"] - res["sl"]) or 1e-9, e["dir"] == "Reversal Up"
     mfe = mae = 0.0
-    for b in after:
+    for b in m5[c["kc"] :]:
         if b["time"] < res["fill_time"]:
             continue
         if b["time"] > res["exit_time"]:
             break
-        mfe = max(
-            mfe,
-            ((b["high"] - res["entry"]) if long else (res["entry"] - b["low"])) / risk,
-        )
-        mae = max(
-            mae,
-            ((res["entry"] - b["low"]) if long else (b["high"] - res["entry"])) / risk,
-        )
+        mfe = max(mfe, ((b["high"] - res["entry"]) if long else (res["entry"] - b["low"])) / risk)
+        mae = max(mae, ((res["entry"] - b["low"]) if long else (b["high"] - res["entry"])) / risk)
     return {
+        **got,
         "mfe_r": round(mfe, 2),
         "mae_r": round(min(mae, 3.0), 2),
         "result": "win" if r > 0.05 else "loss" if r < -0.05 else "be",
@@ -653,9 +646,7 @@ def _real_one(
         "exit_price": res.get("exit_price"),
         "exit_time": res["exit_time"],
         "fill_price": res.get("entry"),
-        "_known": res[
-            "exit_time"
-        ],  # the candle that decided it: a view that ends earlier must not see this result
+        "_known": res["exit_time"],  # the candle that decided it: a view that ends earlier must not see this result
     }, True
 
 
@@ -672,7 +663,9 @@ def apply_real_results(
         cfg["manage_be_r"],
         cfg["manage_trail_start_r"],
         cfg["manage_trail_r"],
-        bot_cfg()["tps"].__repr__(),
+        watchmod.WATCH_VERSION,
+        tuple(watchmod.WATCH_RULES["forms"]),
+        watchmod.WATCH_RULES["window"],
     )
     bar_t = [b["time"] for b in bars]
     point = SYMBOLS[symbol]["point"]
@@ -694,7 +687,7 @@ def apply_real_results(
         if got is not None and m5_times[-1] < got["_known"]:
             got = None  # cached from later data than this (earlier) view has: recompute, never reveal the future
         if got is None:
-            got, final = _real_one(e, m5, m5_times, bar_t, tf, cfg, point)
+            got, final = _real_one(e, m5, m5_times, bar_t, tf, cfg, point, struct_atr(bars, e["i"] + 1))
             if final and key not in _REAL_CACHE:
                 _REAL_CACHE[key] = got
         e.update({k: v for k, v in got.items() if k != "_known"})
@@ -1010,35 +1003,27 @@ def market(
     tf: int | None = None,
     n: int | None = None,
     symbol: str | None = None,
-    profile: str | None = None,
 ):
-    cfg, v = sim_cfg(), None
-    if (
-        profile
-    ):  # the chart and entries as a tracked profile sees them: its timeframe and its own pinned rules
-        if profile not in PROFILES:
-            raise HTTPException(422, f"Unknown profile '{profile}'")
-        cfg, tf, n = {**cfg, **PROFILES[profile]["cfg"]}, PROFILES[profile]["tf"], None
     conn = db_connect()
     try:
-        v = market_view(conn, cfg, at or int(time.time()), tf, n, symbol)
-        v["profile"] = profile
-        return v
+        return market_view(conn, sim_cfg(), at or int(time.time()), tf, n, symbol)
     finally:
         conn.close()
 
 
 @app.get("/api/report/mapped", dependencies=[Depends(require_auth)])
-def mapped_report(profile: str, days: int = 14, fmt: str = "json"):
-    """History replay: map every entry a profile would have found over the last `days` days on both pairs and play each
-    one out on the real M5 candles under the profile's own rules (spread, stop first, its ladder, breakeven and trailing).
+def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
+    """History replay: map every entry the strategy would have found over the last `days` days on both pairs and play each
+    one out on the real M5 candles under the strategy's own rules (the confirmation watch, spread, stop first, its ladder, breakeven and trailing).
     This is a look back at what the rules would have done, NOT a forecast: the rules were shaped on this same history.
     """
-    P = PROFILES.get(profile)
-    if not P:
-        raise HTTPException(422, f"Unknown profile '{profile}'")
+    cfg = sim_cfg()
+    P = {
+        "tf": int(float(cfg["struct_tf"])),
+        "label": "Trading line",
+        "about": "Setups mapped by the engine, entered only after the M5 structure-shift confirmation, with three orders (1R, the previous extreme, a runner), breakeven at 1R and then trailing",
+    }
     days = max(1, min(int(days), 90))
-    cfg = {**sim_cfg(), **P["cfg"]}
     off = int(float(cfg["broker_offset_h"]) * 3600)
     per_bar = 1440 // P["tf"]
     conn = db_connect()
@@ -1225,7 +1210,7 @@ def mapped_records(
     try:
         rows = _mapped_rows(conn, profile, symbol, tf, bias, days)
         lines = [
-            {"profile": r[0], "tf": r[1], "n": r[2], "label": PROFILES[r[0]]["label"] if r[0] in PROFILES else f"M{r[1]} trading line"}
+            {"profile": r[0], "tf": r[1], "n": r[2], "label": f"M{r[1]} trading line"}
             for r in conn.execute("SELECT profile, tf, COUNT(*) FROM mapped GROUP BY profile, tf ORDER BY profile DESC, tf")
         ]  # fmt: skip
         for r in rows:
@@ -1297,7 +1282,7 @@ def mapped_export(
 
 
 class BackfillBody(BaseModel):
-    profile: str = "ext"  # a tracked profile, or "main" for the trading line
+    profile: str = "main"  # kept for older clients: there is only the trading line now
     days: int = 30
 
 
@@ -1306,18 +1291,12 @@ def mapped_backfill(body: BackfillBody):
     """Map and simulate the last N days on both pairs and record every entry (marked source "replay"). Entries already
     recorded keep their original record, and settled outcomes never change."""
     days = max(1, min(int(body.days), 90))
-    if body.profile == "main":
-        P, cfg, tf = None, sim_cfg(), None
-    else:
-        P = PROFILES.get(body.profile)
-        if not P:
-            raise HTTPException(422, f"Unknown profile '{body.profile}'")
-        cfg, tf = {**sim_cfg(), **P["cfg"]}, P["tf"]
+    cfg = sim_cfg()
     conn = db_connect()
     added, per = 0, {}
     try:
         for sym in SYMBOLS:
-            tfx = tf or int(float(cfg["struct_tf"]))
+            tfx = int(float(cfg["struct_tf"]))
             try:
                 v = market_view(
                     conn,
@@ -1331,9 +1310,7 @@ def mapped_backfill(body: BackfillBody):
                 )
             except HTTPException:
                 continue
-            n = record_mapped(
-                conn, v, "" if body.profile == "main" else body.profile, source="replay"
-            )
+            n = record_mapped(conn, v, source="replay")
             per[SYMBOLS[sym]["label"]] = {"mapped": len(v["entries"]), "new": n}
             added += n
     finally:
@@ -1424,26 +1401,18 @@ class SaveSignal(BaseModel):
     tf: int | None = None
     n: int | None = None
     symbol: str | None = None
-    profile: str | None = None
 
 
 @app.post("/api/signals/save", dependencies=[Depends(require_auth)])
 def save_signal(body: SaveSignal):
     """Record a mapped entry as a permanent signal (append-only). Saving the same entry twice returns the first record."""
-    cfg, tf, n, P = sim_cfg(), body.tf, body.n, PROFILES.get(body.profile or "")
-    if body.profile and not P:
-        raise HTTPException(422, f"Unknown profile '{body.profile}'")
-    if P:
-        cfg, tf, n = {**cfg, **P["cfg"]}, P["tf"], None
+    cfg, tf, n = sim_cfg(), body.tf, body.n
     conn = db_connect()
     try:
         v = market_view(conn, cfg, body.at or int(time.time()), tf, n, body.symbol)
         e = next((x for x in v["entries"] if x["t"] == body.entry_t), None)
         if not e:
             raise HTTPException(404, "That entry is not in the current analysis window")
-        if P:
-            e["profile"] = body.profile
-            e["profile_sim"] = {k: P["cfg"][k] for k in PROFILE_SIM_KEYS}
         sid, existing = _store_signal(conn, v, e)
         return {"id": sid, "existing": existing}
     finally:
@@ -1465,7 +1434,6 @@ def _store_signal(conn, v: dict, e: dict) -> tuple[int, bool]:
             and (old.get("symbol") or DEFAULT_SYMBOL) == v["symbol"]
             and old.get("tf") in (None, v["tf"])
             and (old.get("trigger") or "ext") == (e.get("trigger") or "ext")
-            and old.get("profile") == e.get("profile")
         ):
             return i, True
     st = {
@@ -1496,10 +1464,6 @@ def _store_signal(conn, v: dict, e: dict) -> tuple[int, bool]:
         "type": e["type"],
         "trigger": e.get("trigger", "ext"),
         "version": STRATEGY_VERSION,
-        "profile": e.get("profile"),
-        "profile_sim": e.get(
-            "profile_sim"
-        ),  # the fill, stop-management and fill-window rules this signal is scored under
         "htf_view": e.get("htf"),
         "setup": setup,
         "tf": v["tf"],
@@ -1568,25 +1532,11 @@ def list_analyses():
 
 RUNNER_R = 50.0  # the simulator's name for "no take-profit"
 SIM_DEFAULTS = {
-    "sim_atr_mult": "1.0",
-    "sim_rr": "2.0",
     "broker_offset_h": "2",  # JustMarkets server time is UTC+2 (winter); a wrong value shifts every candle window
     "sim_symbol": "XAUUSD.m",
     "sim_point": "0.01",
-    "sim_fill_bars": "24",
-    "struct_tf": "15",
-    "struct_swing": "3",
-    "entry_retrace": "0.3",
-    "entry_buffer": "0.2",
-    "entry_floor": "0.75",  # minimum stop distance in ATR14 (backtest: removes noise-sized stops)
-    "entry_mode": "market",  # market = fill at the next open; limit = wait for price to return to the entry
-    # How a mapped signal becomes a simulated trade: "confirmed" = wait for a structure shift on M5 first
-    # (see watch.py), "immediate" = enter at once at the mapped entry (the old way, what the bot trades today).
-    "sim_entry": "confirmed",
-    # Stop management after the fill, in R (multiples of the initial stop distance). 0 turns a step off.
-    "manage_be_r": "1.0",  # move the stop to breakeven once price is this far in profit
-    "manage_trail_start_r": "1.5",  # start trailing at this much profit
-    "manage_trail_r": "1.5",  # keep the stop this far behind the best price
+    "sim_atr_mult": "1.0",
+    **strategy.STRATEGY_CFG,  # the strategy itself is fixed (strategy.py), never a setting
 }
 
 
@@ -1608,56 +1558,29 @@ def sim_tps(own: list[float] | None = None) -> list[float] | None:
 
 
 def sim_cfg() -> dict:
-    return {k: get_setting(k) or v for k, v in SIM_DEFAULTS.items()}
+    """The settings, with the strategy's own rules always applied over anything stored in the database."""
+    return {**{k: get_setting(k) or v for k, v in SIM_DEFAULTS.items()}, **strategy.STRATEGY_CFG}
 
 
 class SimCfg(BaseModel):
-    sim_rr: float
-    broker_offset_h: float
-    sim_fill_bars: int = 24
-    struct_tf: int = 15
-    struct_swing: int = 3
-    entry_retrace: float = 0.3
-    entry_buffer: float = 0.2
-    entry_floor: float = 0.75
-    entry_mode: str = "market"
-    manage_be_r: float = 1.0
-    manage_trail_start_r: float = 1.5
-    manage_trail_r: float = 1.5
-    sim_entry: str = "confirmed"
+    broker_offset_h: float  # the only setting left: it describes the broker, not the strategy
 
 
 @app.get("/api/settings/sim", dependencies=[Depends(require_auth)])
 def read_sim_cfg():
-    return sim_cfg()
+    return {
+        **sim_cfg(),
+        "strategy_version": STRATEGY_VERSION,
+        "watch": {**watchmod.WATCH_RULES, "version": watchmod.WATCH_VERSION},
+    }
 
 
 @app.post("/api/settings/sim", dependencies=[Depends(require_auth)])
 def write_sim_cfg(c: SimCfg):
-    if (
-        c.sim_rr <= 0
-        or not 0 <= c.entry_retrace < 1
-        or c.entry_buffer < 0
-        or c.entry_floor < 0
-        or not 0 <= c.manage_be_r <= 10
-        or not 0 <= c.manage_trail_start_r <= 20
-        or not 0 <= c.manage_trail_r <= 10
-    ):
-        raise HTTPException(
-            422,
-            "R target must be positive, pullback 0-1, buffer and floor not negative",
-        )
-    if c.struct_tf not in (5, 15, 30, 60) or not 1 <= c.struct_swing <= 10:
-        raise HTTPException(
-            422, "Structure timeframe must be 5, 15, 30 or 60 and swing size 1-10"
-        )
-    if c.entry_mode not in ("market", "limit"):
-        raise HTTPException(422, "Entry mode must be market or limit")
-    if c.sim_entry not in ("confirmed", "immediate"):
-        raise HTTPException(422, "Simulated entry must be confirmed or immediate")
-    for k, v in c.model_dump().items():
-        set_setting(k, str(v))
-    return sim_cfg()
+    if not -14 <= c.broker_offset_h <= 14:
+        raise HTTPException(422, "The broker clock offset must be between -14 and 14 hours")
+    set_setting("broker_offset_h", str(c.broker_offset_h))
+    return read_sim_cfg()
 
 
 def _imm_summary(r: dict) -> dict:
@@ -1678,16 +1601,13 @@ def _imm_summary(r: dict) -> dict:
     }
 
 
-def _simulate_analysis(conn, a, model: str) -> dict:
-    """Replay one saved signal on the stored M5 candles. `model` "immediate" enters at the mapped entry (the bot's way);
-    "confirmed" first waits for a structure-shift confirmation after the signal (watch.py) and enters there. Nothing is
-    stored here. A trade that is still running comes back with the candle that is forming right now (display only).
+def _simulate_analysis(conn, a) -> dict:
+    """Replay one saved signal on the stored M5 candles with THE strategy (strategy.py): the setup is watched for a
+    confirmation and the trade starts on the candle after it. Nothing is stored here. A trade that is still running comes
+    back with the candle that is forming right now (display only).
     """
     analysis = json.loads(a["result_json"])
-    cfg = {
-        **sim_cfg(),
-        **(analysis.get("profile_sim") or {}),
-    }  # a profile signal keeps its own rules
+    cfg = sim_cfg()
     sym = analysis.get("symbol") or DEFAULT_SYMBOL
     level = analysis["level"]
     t0 = a["created_at"] + int(
@@ -1736,18 +1656,16 @@ def _simulate_analysis(conn, a, model: str) -> dict:
                 "msg": f"WARNING: first available bar is {(after[0]['time'] - t0) // 60} min after the signal (data gap)",
             },
         )
-    entry_model = "immediate"
-    if model == "confirmed":
-        cres = _confirmed_result(conn, cfg, sym, analysis, res)
-        if cres is not None:
-            res, entry_model = cres, "confirmed"
+    entry_model = "immediate"  # only for an old signal that did not keep what the watch needs
+    cres = _confirmed_result(conn, cfg, sym, analysis, res)
+    if cres is not None:
+        res, entry_model = cres, "confirmed"
     res.update(
         analysis_id=a["id"],
         setup=analysis.get("setup"),
         context=analysis.get("context") or entry_context(conn, cfg, a["id"], analysis),
         structure=analysis.get("structure"),
         symbol=sym,
-        profile=analysis.get("profile"),
         tf=analysis.get("tf"),
         locked=False,
         entry_model=entry_model,
@@ -1807,7 +1725,7 @@ def run_simulation(analysis_id: int):
             422, "This analysis produced no signal - nothing to simulate"
         )
     try:
-        res = _simulate_analysis(conn, a, sim_cfg()["sim_entry"])
+        res = _simulate_analysis(conn, a)
         if res["status"] in ("closed", "no_fill"):
             conn.execute(
                 "INSERT OR IGNORE INTO trades (analysis_id, closed_at, outcome, r, result_json) VALUES (?,?,?,?,?)",
@@ -1862,7 +1780,7 @@ def reconfirm_saved(limit: int | None = None, force: bool = False) -> dict:
             if not a or not a["signal"]:
                 continue
             try:
-                new = _simulate_analysis(conn, a, "confirmed")
+                new = _simulate_analysis(conn, a)
             except HTTPException:
                 out["skipped"] += 1
                 continue
@@ -2067,46 +1985,7 @@ BOT_DEFAULTS = {
     "bot_lot_XAUUSD.m": "0.01",
     "bot_lot_BTCUSD.m": "0.01",
     "bot_one_campaign": "1",  # 1 = no new signal while a trade on the same symbol and side is still active
-    "bot_shadow_tfs": "",  # other timeframes tracked in parallel: recorded and simulated, never traded (e.g. "30")
-    "bot_profiles": "ext",  # tracked trading profiles: recorded and simulated for the forward test, never traded
 }
-
-# The tracked profile. It is the same engine as the trading line, but every rule is pinned here (not read from the
-# Settings page), so its records stay comparable over time while you change your own settings. It is TRACKED only:
-# every signal is recorded, simulated on real candles and locked into the records, and no order is ever sent.
-_PIN = {
-    k: SIM_DEFAULTS[k]
-    for k in ("struct_swing", "entry_retrace", "entry_buffer", "entry_floor", "sim_rr", "sim_atr_mult")
-}  # fmt: skip
-PROFILE_SIM_KEYS = (
-    "entry_mode", "sim_fill_bars", "manage_be_r", "manage_trail_start_r", "manage_trail_r",
-)  # fmt: skip
-PROFILES = {
-    "ext": {
-        "label": "Structure",
-        "tf": 15,
-        "about": "External structure, entries on a confirmed lower high / higher low, H1 external bias, orders at 1R, the previous external extreme and a runner, breakeven then trailing",
-        "max_orders": 3,
-        "cfg": {
-            **_PIN,
-            "entry_mode": "limit",
-            "sim_fill_bars": "24",
-            "manage_be_r": "1.0",
-            "manage_trail_start_r": "1.5",
-            "manage_trail_r": "1.5",
-        },
-    },
-}
-
-
-def parse_shadow(token: str) -> int:
-    """A tracked timeframe is written as its minutes, "30" or "60": the same engine and settings as the trading line, on
-    that timeframe. An older "30:swing" is read as "30"."""
-    tf_s = token.partition(":")[0]
-    if not tf_s.isdigit() or int(tf_s) not in (15, 30, 60):
-        raise ValueError(token)
-    return int(tf_s)
-
 
 def bot_cfg() -> dict:
     c = {k: get_setting(k) or v for k, v in BOT_DEFAULTS.items()}
@@ -2119,14 +1998,6 @@ def bot_cfg() -> dict:
         "lots": {s: float(c[f"bot_lot_{s}"]) for s in SYMBOLS},
         "max_trades": MAX_TRADES,
         "one_campaign": c["bot_one_campaign"] != "0",
-        "shadow_tfs": list(
-            dict.fromkeys(
-                str(parse_shadow(x.strip()))
-                for x in c["bot_shadow_tfs"].split(",")
-                if x.strip() and _valid_token(x.strip())
-            )
-        ),
-        "profiles": [x for x in c["bot_profiles"].split(",") if x in PROFILES],
     }
 
 
@@ -2228,128 +2099,36 @@ _seen_bar: dict[str, int] = {}
 _last_note: dict[str, str] = {}
 
 
-def scan_symbol(
-    sym: str,
-    cfg: dict,
-    tf: int | None = None,
-    shadow: bool = False,
-    profile: str | None = None,
-    record_only: bool = False,
-):
-    """Look for a signal on `sym`. tf=None is the trading timeframe. With shadow=True (another timeframe tracked in
-    parallel) the signal is recorded and simulated for the forward test, but no order is ever created.
-    """
+def scan_symbol(sym: str, cfg: dict, record_only: bool = False):
+    """Map the trading line of `sym` and record every entry. A fresh entry becomes a Telegram alert, a saved signal and a
+    confirmation watch inside record_mapped (watch_start). No order exists yet: orders are created only when the watch
+    confirms the setup (place_confirmed, from watch_tick). `record_only` is used while the bot is stopped."""
     conn = db_connect()
     try:
-        scfg = sim_cfg()
-        P = PROFILES.get(profile) if profile else None
-        if P:  # a tracked profile: its own timeframe and pinned rules, recorded only
-            shadow, tf = True, P["tf"]
-            scfg = {**scfg, **P["cfg"]}
-            last5 = conn.execute(
-                "SELECT MAX(time) FROM bars WHERE symbol=? AND timeframe='5'", (sym,)
-            ).fetchone()[0]
-            if not record_only and _seen_m5.get(f"{sym}:{profile}") == last5:
-                return  # no new M5 candle since the last look, so nothing can have changed
-        tag = P["label"] if P else f"M{tf}"
-        label = SYMBOLS[sym]["label"] + (f" {tag}" if shadow else "")
-        ck = f"{sym}:{profile or tf or 'main'}"
+        label = SYMBOLS[sym]["label"]
         try:
-            v = market_view(conn, scfg, int(time.time()), tf, None, sym)
+            v = market_view(conn, sim_cfg(), int(time.time()), None, None, sym)
         except HTTPException as ex:
             msg = f"{label}: {ex.detail}"
-            if _last_note.get(ck) != msg:
-                _last_note[ck] = msg
+            if _last_note.get(sym) != msg:
+                _last_note[sym] = msg
                 blog(msg, "warn")
             return
         if v["age_s"] > 25 * 60:
             msg = f"{label}: no fresh candles for {v['age_s'] // 60} min (market closed or EA not syncing), waiting"
-            if _last_note.get(ck) != msg:
-                _last_note[ck] = msg
+            if _last_note.get(sym) != msg:
+                _last_note[sym] = msg
                 blog(msg, "warn")
             return
-        _last_note.pop(ck, None)
-        if P and not record_only:
-            _seen_m5[f"{sym}:{profile}"] = last5
-        record_mapped(conn, v, profile or "")
+        _last_note.pop(sym, None)
+        record_mapped(conn, v)
         if record_only:
             return
         last_bar = v["bars"][-1]["time"]
-        rep = v["report"]
-        new_bar = _seen_bar.get(ck) != last_bar
-        _seen_bar[ck] = last_bar
-        if rep.get("active") is None:
-            if new_bar and not shadow:
-                st = v["structure"]
-                blog(
-                    f"{label} M{v['tf']}: {st['bias']} structure, {rep['entry_status']}"
-                )
-            return
-        e = v["entries"][rep["active"]]
-        if P:
-            e["profile"] = profile
-            e["profile_sim"] = {k: P["cfg"][k] for k in PROFILE_SIM_KEYS}
-        sid, existing = _store_signal(conn, v, e)
-        if conn.execute(
-            "SELECT COUNT(*) FROM bot_orders WHERE signal_id=?", (sid,)
-        ).fetchone()[0]:
-            return  # already handled
-        blog(
-            f"{'SHADOW ' if shadow else ''}SIGNAL #{sid} {label}: {e['side'].upper()} {'shift' if e['type'] == 'shift' else 'continuation'} "
-            f"at {e['entry']:.2f}, stop {e['sl']:.2f} ({'saved to Analysis' if not existing else 'already in Analysis'})",
-            "signal",
-        )
-        if (
-            shadow
-        ):  # tracked for the forward test only: remember we saw it, never create an order
-            now_ = int(time.time())
-            conn.execute(
-                "INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    sid,
-                    sym,
-                    e["side"],
-                    0,
-                    e["entry"],
-                    e["sl"],
-                    e["tp"],
-                    0,
-                    "shadow",
-                    now_,
-                    now_,
-                    f"shadow {tag}: recorded and simulated, never traded",
-                ),
-            )
-            conn.commit()
-            return
-        last = conn.execute(
-            "SELECT close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1",
-            (sym,),
-        ).fetchone()
-        with BOT_LOCK:
-            note = queue_orders(conn, cfg, sid, sym, e, last[0])
-            if note.endswith(
-                "skipped"
-            ):  # remember we looked, so the same signal is not retried every cycle
-                conn.execute(
-                    "INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        sid,
-                        sym,
-                        e["side"],
-                        0,
-                        e["entry"],
-                        e["sl"],
-                        e["tp"],
-                        0,
-                        "skipped",
-                        int(time.time()),
-                        int(time.time()),
-                        note,
-                    ),
-                )
-                conn.commit()
-        blog(f"Signal #{sid}: {note}", "warn" if note.endswith("skipped") else "order")
+        new_bar = _seen_bar.get(sym) != last_bar
+        _seen_bar[sym] = last_bar
+        if new_bar:
+            blog(f"{label} M{v['tf']}: {v['structure']['bias']} structure, {v['report']['entry_status']}")
     finally:
         conn.close()
 
@@ -2386,50 +2165,26 @@ def housekeeping(cfg: dict):
 
 
 def record_all(cfg: dict):
-    """Map and simulate every line (the trading line, tracked timeframes and profiles) without creating any signal or
-    order, once per new M5 candle. Used while the bot is stopped."""
+    """Map and record the trading line on both pairs, once per new M5 candle, without creating any order. Used while the
+    bot is stopped: the records, the watch and the Telegram alerts carry on."""
     conn = db_connect()
     try:
         for sym in cfg["symbols"]:
-            last5 = conn.execute(
-                "SELECT MAX(time) FROM bars WHERE symbol=? AND timeframe='5'", (sym,)
-            ).fetchone()[0]
+            last5 = conn.execute("SELECT MAX(time) FROM bars WHERE symbol=? AND timeframe='5'", (sym,)).fetchone()[0]
             if _seen_m5.get(f"rec:{sym}") == last5:
                 continue
-            lines = (
-                [(None, None)]
-                + [
-                    (parse_shadow(t), None)
-                    for t in cfg["shadow_tfs"]
-                    if _valid_token(t)
-                ]
-                + [(None, p) for p in cfg["profiles"]]
-            )
-            for tf, prof in lines:
-                try:
-                    scan_symbol(sym, cfg, tf, tf is not None, prof, record_only=True)
-                except Exception as ex:
-                    blog(f"Record error ({sym}): {ex}", "error")
+            try:
+                scan_symbol(sym, cfg, record_only=True)
+            except Exception as ex:
+                blog(f"Record error ({sym}): {ex}", "error")
             _seen_m5[f"rec:{sym}"] = last5
     finally:
         conn.close()
 
 
-def _valid_token(t: str) -> bool:
-    try:
-        parse_shadow(t)
-        return True
-    except ValueError:
-        return False
-
-
 _SIM_TRY: dict[int, float] = {}
-_stale_closes: set[int] = (
-    set()
-)  # order ids whose mismatching closed deal was already reported
-_seen_m5: dict[str, int] = (
-    {}
-)  # newest M5 candle each tracked profile has already been scanned on
+_stale_closes: set[int] = set()  # order ids whose mismatching closed deal was already reported
+_seen_m5: dict[str, int] = {}  # newest M5 candle the recorder has already scanned, per symbol
 
 
 def auto_simulate_signals(limit: int = 12):
@@ -2463,8 +2218,8 @@ def auto_simulate_signals(limit: int = 12):
 
 # ---------------------------------------------------------------- confirmation watch and Telegram alerts
 # A mapped setup is a place to look, not an entry. The moment the trading line maps one, an alert goes to Telegram and a
-# watch starts on the next M5 candles (rules and reasons in watch.py). The confirmed entry is TRACKED and compared with
-# the immediate entry on the very same signals; the bot still trades the immediate entry.
+# watch starts on the next M5 candles (rules and reasons in watch.py). A confirmed setup IS the entry (strategy.py): the bot
+# places its orders then, and Simulate and every record use the same entry. The at-once entry is kept only for comparison.
 
 
 def _now_b() -> int:
@@ -2542,7 +2297,9 @@ def retry_alerts() -> None:
 
 
 def watch_start(conn, v: dict, e: dict, mapped_id: int) -> None:
-    """A fresh entry of the trading line was mapped: tell Telegram and begin watching for the confirmation candle."""
+    """A fresh entry of the trading line was mapped: save it as a signal (so Analysis and Simulate have it whether or not the
+    bot is running), tell Telegram and begin watching for the confirmation."""
+    _store_signal(conn, v, e)
     tf, sym = v["tf"], v["symbol"]
     bars = v["bars"]
     k = next((i for i, b in enumerate(bars) if b["time"] == e["t"]), None)
@@ -2606,53 +2363,20 @@ def _atr_at(conn, sym: str, tf: int, candle_t: int) -> float | None:
 
 
 def confirm_sim(
-    conn,
-    cfg: dict,
-    sym: str,
-    side: str,
-    tf: int,
-    entry_t: int,
-    entry: float,
-    sl: float,
-    leg: float,
-    now_b: int,
+    conn, cfg: dict, sym: str, side: str, tf: int, entry_t: int, entry: float, sl: float, leg: float, now_b: int
 ) -> dict:
-    """Run the confirmation watch on stored M5 candles for one mapped signal, and when a confirmation formed simulate the
-    trade from it: a market fill on the candle after the confirmation, the same stop, the ladder the watch worked out and
-    the stop management of `cfg`. This is the one function Simulate, the saved simulations and the history backfill share,
-    so they can never disagree with the live watch. Returns {"ev", "atr15", "signal_t", "res"} (res = simulator result or None).
-    """
-    W = watchmod.WATCH_RULES["window"]
+    """The strategy (strategy.py) on the stored M5 candles for one mapped setup: the confirmation watch and, when a
+    confirmation formed, the simulated trade from it. This is the one function Simulate, the saved simulations and the
+    history backfill share, so they can never disagree with the live watch or with the scoring of mapped records.
+    Returns {"ev", "atr15", "signal_t", "res", "wafter"} (res = simulator result or None)."""
     signal_t = entry_t + tf * 60  # broker time the signal candle closed
     atr15 = _atr_at(conn, sym, tf, entry_t) or abs(entry - sl) / 0.75
-    wbefore = _m5_rows(conn, sym, signal_t, desc_limit=watchmod.WATCH_RULES["history"])
-    wafter = _m5_rows(conn, sym, signal_t, signal_t + (W + 10) * 300)
-    ev = watchmod.evaluate(
-        wbefore, wafter, side, entry, sl, leg, atr15, now_b, signal_t
-    )
-    out = {
-        "ev": ev,
-        "atr15": atr15,
-        "signal_t": signal_t,
-        "res": None,
-        "wafter": wafter,
-    }
-    if ev["status"] == "confirmed":
-        conf_end = ev["time"] + 300
-        prev = _m5_rows(conn, sym, conf_end, desc_limit=900)
-        rest = [
-            b
-            for b in _m5_rows(conn, sym, conf_end, conf_end + 2000 * 300)
-            if b["time"] + 300 <= now_b
-        ]
-        if len(prev) >= 15:
-            tps = [RUNNER_R if x == 0 else x for x in ev["ladder"]]
-            out["res"] = simulate(
-                prev, rest, "Reversal Down" if side == "sell" else "Reversal Up", ev["price"], 1.0,
-                float(cfg["sim_rr"]), SYMBOLS[sym]["point"], int(float(cfg["sim_fill_bars"])), sl,
-                "market", tps, **manage_args(cfg),
-            )  # fmt: skip
-    return out
+    m5 = _m5_rows(conn, sym, signal_t, desc_limit=940) + _m5_rows(conn, sym, signal_t, signal_t + 2100 * 300)
+    c = strategy.confirm_trade(
+        m5, [b["time"] for b in m5], side, entry, sl, leg, atr15, signal_t, now_b, SYMBOLS[sym]["point"],
+        int(float(cfg["sim_fill_bars"])), float(cfg["sim_rr"]), manage_args(cfg),
+    )  # fmt: skip
+    return {"ev": c["ev"], "atr15": atr15, "signal_t": signal_t, "res": c["res"], "wafter": c["wafter"]}
 
 
 _KIND_NAME = {"choch": "a structure shift", "rejection": "a rejection candle", "displacement": "a displacement candle", "engulf": "an engulfing candle"}
@@ -2746,6 +2470,52 @@ def _confirmed_result(
     return {**res, "watch": watch, "immediate": _imm_summary(imm)}
 
 
+def place_confirmed(conn, w, ev: dict) -> None:
+    """The setup was confirmed, so this is the entry. When the bot is running it becomes orders now (a market order on the
+    next candle: the same stop, the ladder the watch worked out). A stopped bot only records it."""
+    label, mid, sell = SYMBOLS[w["symbol"]]["label"], w["mapped_id"], w["side"] == "sell"
+    cfg = bot_cfg()
+    if not cfg["running"] or w["symbol"] not in cfg["symbols"]:
+        blog(f"Setup #{mid} {label} confirmed while the bot is stopped: no order, recorded only", "info")
+        return
+    age = _now_b() - (ev["time"] + 300)
+    if age > watchmod.WATCH_MAX_AGE_S:
+        blog(f"Setup #{mid} {label} was confirmed {age // 60} min ago: too late for a market entry, no order", "warn")
+        return
+    off = int(float(sim_cfg()["broker_offset_h"]) * 3600)
+    sid = next(
+        (
+            r[0]
+            for r in conn.execute(
+                "SELECT id, result_json FROM analyses WHERE created_at=? AND signal=?",
+                (w["signal_t"] - off, "Reversal Down" if sell else "Reversal Up"),
+            ).fetchall()
+            if (json.loads(r[1]).get("symbol") or DEFAULT_SYMBOL) == w["symbol"]
+        ),
+        None,
+    )
+    if sid is None:
+        blog(f"Setup #{mid} {label} confirmed but its saved signal was not found: no order", "warn")
+        return
+    if conn.execute("SELECT COUNT(*) FROM bot_orders WHERE signal_id=?", (sid,)).fetchone()[0]:
+        return  # already handled
+    last = conn.execute(
+        "SELECT close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1", (w["symbol"],)
+    ).fetchone()
+    e = {"side": w["side"], "entry": ev["price"], "sl": w["sl"], "ladder": ev["ladder"]}
+    with BOT_LOCK:
+        note = queue_orders(conn, cfg, sid, w["symbol"], e, last[0])
+        if note.endswith("skipped"):  # remember we looked, so the same signal is not retried every cycle
+            now = int(time.time())
+            conn.execute(
+                "INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, w["symbol"], w["side"], 0, ev["price"], w["sl"], 0, 0, "skipped", now, now, note),
+            )
+            conn.commit()
+    blog(f"Signal #{sid} confirmed: {note}", "warn" if note.endswith("skipped") else "order")
+
+
 def watch_tick() -> None:
     """Move every open watch forward on the candles that have closed, and score confirmed entries as they play out."""
     conn = db_connect()
@@ -2794,7 +2564,7 @@ def watch_tick() -> None:
                 conn.commit()
                 blog(
                     f"CONFIRMED setup #{w['mapped_id']} {label}: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f} "
-                    f"(stop {w['sl']:.2f}). Tracked only, the bot still trades the immediate entry.",
+                    f"(stop {w['sl']:.2f}). This is the entry.",
                     "signal",
                 )
                 tg_alert(
@@ -2802,6 +2572,7 @@ def watch_tick() -> None:
                     watchmod.confirmed_text(label, sym, w["side"], ev["kind"], ev["price"], w["sl"], ev["ladder"], w["leg"], w["mapped_id"]),
                     ev["time"] + 300,
                 )  # fmt: skip
+                place_confirmed(conn, w, ev)
             else:
                 conn.execute(
                     "UPDATE watch SET status=?, why=?, result='none', r=0, final=1, updated_at=? WHERE mapped_id=?",
@@ -2822,8 +2593,8 @@ def watch_tick() -> None:
                     ev_b,
                 )
 
-        # score the confirmed entries (market fill after the confirmation candle, the tracked profile's stop management)
-        cfgp = {**sim_cfg(), **PROFILES["ext"]["cfg"]}
+        # score the confirmed entries (market fill after the confirmation candle, the strategy's stop management)
+        cfgp = sim_cfg()
         for w in conn.execute(
             "SELECT * FROM watch WHERE final=0 AND status='confirmed'"
         ).fetchall():
@@ -2859,10 +2630,14 @@ def watch_compare(conn) -> dict:
     """The same signals, two ways to enter: at once (what the bot does) or after a confirmation candle. A cancelled or
     expired watch is 0R (no trade); only signals whose immediate outcome AND watch are both finished are paired.
     """
-    rows = conn.execute(
-        """SELECT w.status, w.conf_kind, w.r AS wr, m.result AS mres, m.r AS mr
-           FROM watch w JOIN mapped m ON m.id = w.mapped_id WHERE w.final=1 AND m.final=1"""
-    ).fetchall()
+    prev_factory, conn.row_factory = conn.row_factory, sqlite3.Row  # callers differ: read rows by name either way
+    try:
+        rows = conn.execute(
+            """SELECT w.status, w.conf_kind, w.r AS wr, m.engine_result AS mres, m.engine_r AS mr
+               FROM watch w JOIN mapped m ON m.id = w.mapped_id WHERE w.final=1 AND m.final=1"""
+        ).fetchall()
+    finally:
+        conn.row_factory = prev_factory
 
     def blk(rs: list[float]) -> dict:
         n = len(rs)
@@ -2949,14 +2724,14 @@ def watch_backfill(days: int = 400, limit: int = 3000) -> dict:
     }
     try:
         now_b = _now_b()
-        cfg = {**sim_cfg(), **PROFILES["ext"]["cfg"]}
+        cfg = sim_cfg()
         seen = {
             (w[0], w[1], w[2], w[3])
             for w in conn.execute("SELECT symbol, tf, signal_t, side FROM watch")
         }
         have = {r[0] for r in conn.execute("SELECT mapped_id FROM watch")}
         rows = conn.execute(
-            "SELECT * FROM mapped WHERE profile IN ('', 'ext') AND blocked=0 AND entry_t>=? ORDER BY entry_t LIMIT ?",
+            "SELECT * FROM mapped WHERE profile='' AND blocked=0 AND entry_t>=? ORDER BY entry_t LIMIT ?",
             (now_b - days * 86400, limit),
         ).fetchall()
         for m in rows:
@@ -3054,9 +2829,9 @@ def watch_status():
             active.append(d)
         elif len(recent) < 10:
             m = conn.execute(
-                "SELECT result, r FROM mapped WHERE id=?", (w["mapped_id"],)
+                "SELECT engine_result, engine_r FROM mapped WHERE id=?", (w["mapped_id"],)
             ).fetchone()
-            d["immediate"] = {"result": m["result"], "r": m["r"]} if m else None
+            d["immediate"] = {"result": m["engine_result"], "r": m["engine_r"]} if m else None
             recent.append(d)
     last = conn.execute(
         "SELECT kind, ok, detail, ts, mapped_id FROM alerts ORDER BY id DESC LIMIT 1"
@@ -3105,23 +2880,12 @@ def bot_loop():
             if cfg["running"]:
                 for sym in cfg["symbols"]:
                     scan_symbol(sym, cfg)
-                    for tok in cfg["shadow_tfs"]:
-                        try:
-                            t = parse_shadow(tok)
-                        except ValueError:
-                            continue
-                        scan_symbol(sym, cfg, t, True)
-                    for pr in cfg["profiles"]:
-                        scan_symbol(sym, cfg, profile=pr)
                 housekeeping(cfg)
-            else:  # the bot is stopped: still map and simulate every line so the records keep growing
+            else:  # the bot is stopped: still map and record, so the watch, the alerts and the records carry on
                 record_all(cfg)
             auto_simulate_signals()
-            if sim_cfg()["sim_entry"] == "confirmed":
-                watch_refresh_old()  # replayed history follows the current watch rules
-                reconfirm_saved(
-                    limit=6
-                )  # saved simulations follow the confirmation entry too
+            watch_refresh_old()  # replayed history follows the current watch rules
+            reconfirm_saved(limit=6)  # saved simulations follow the strategy too
             watch_tick()
             retry_alerts()
         except Exception as ex:  # never let the thread die
@@ -3148,7 +2912,7 @@ def bot_status():
     orders = [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM bot_orders WHERE status NOT IN ('skipped','shadow') ORDER BY id DESC LIMIT 30"
+            "SELECT * FROM bot_orders WHERE status NOT IN ('skipped') ORDER BY id DESC LIMIT 30"
         )
     ]
     n_active = active_count(conn)
@@ -3162,15 +2926,6 @@ def bot_status():
         "orders": orders,
         "last_log": last_log,
         "slippage": slip,
-        "profiles": {
-            k: {
-                "label": v["label"],
-                "about": v["about"],
-                "tf": v["tf"],
-                "max_orders": v["max_orders"],
-            }
-            for k, v in PROFILES.items()
-        },
     }
 
 
@@ -3227,7 +2982,7 @@ def export_records():
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow(
-        ["id", "signal_time_utc", "symbol", "profile", "timeframe", "trigger", "side", "kind", "entry", "stop",
+        ["id", "signal_time_utc", "symbol", "confirmed_by", "timeframe", "trigger", "side", "kind", "entry", "stop",
          "ladder_r", "session", "h1_bias_vs_trade", "zone", "room_r", "regime", "version", "outcome",
          "r_per_order", "fill_price", "exit_price", "exit_time_utc"]
     )  # fmt: skip
@@ -3235,14 +2990,13 @@ def export_records():
         a = json.loads(rj)
         tr = json.loads(trj) if trj else {}
         ctx = a.get("context") or {}
-        prof = a.get("profile")
         et = tr.get("exit_time")
         w.writerow(
             [
                 aid,
                 iso(created),
                 (a.get("symbol") or DEFAULT_SYMBOL),
-                PROFILES[prof]["label"] if prof in PROFILES else "trading line",
+                (tr.get("watch") or {}).get("kind") or (tr.get("watch") or {}).get("status") or "",
                 f"M{a.get('tf') or 15}",
                 a.get("trigger") or "ext",
                 "buy" if sig == "Reversal Up" else "sell",
@@ -3353,19 +3107,18 @@ def forward_verdict(rows: list[tuple[str, float]]) -> dict:
 @app.get("/api/stats/forward", dependencies=[Depends(require_auth)])
 def forward_stats():
     """The forward test: every recorded signal that has a locked outcome, grouped by timeframe and by whether the bot
-    really traded it, a shadow timeframe or a dry run. R is the average per order of the ladder.
+    really traded it (traded) or only followed it (tracked). R is the average per order of the ladder.
     """
     conn = db_connect()
     rows = conn.execute(
         """SELECT a.id, a.result_json, t.outcome, t.r,
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status IN ('open','closed')) AS filled,
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status='shadow') AS shadow
+                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status IN ('open','closed')) AS filled
            FROM analyses a JOIN trades t ON t.analysis_id=a.id ORDER BY a.id"""
     ).fetchall()
     conn.close()
     groups: dict = {}
     allr: list[float] = []
-    for _, rj, outcome, r, filled, shadow in rows:
+    for _, rj, outcome, r, filled in rows:
         if outcome == "No Fill" or r is None:
             continue
         try:
@@ -3373,15 +3126,10 @@ def forward_stats():
             tf = int(j.get("tf") or 15)
             trig = j.get("trigger") or "ext"
             sym = str(j.get("symbol") or "?")
-            prof = j.get("profile") or ""
         except (ValueError, TypeError):
-            tf, trig, sym, prof = 15, "ext", "?", ""
-        kind = "traded" if filled else "shadow" if shadow else "dry run"
-        if (
-            prof
-        ):  # a profile's own scan is "tracked"; one you saved by hand is kept apart so picking cannot bias the verdict
-            kind = "tracked" if shadow else "saved by hand"
-        groups.setdefault((prof, tf, trig, kind), []).append((sym, r))
+            tf, trig, sym = 15, "ext", "?"
+        kind = "traded" if filled else "tracked"
+        groups.setdefault(("", tf, trig, kind), []).append((sym, r))
         allr.append(r)
     out = []
     for (prof, tf, trig, kind), srs in sorted(groups.items()):
@@ -3393,8 +3141,8 @@ def forward_stats():
             {
                 "tf": tf,
                 "trigger": trig,
-                "profile": prof or None,
-                "profile_label": PROFILES[prof]["label"] if prof in PROFILES else None,
+                "profile": None,
+                "profile_label": None,
                 "kind": kind,
                 "n": n,
                 "win": sum(1 for x in rs if x > 0.05) / n,
@@ -3454,22 +3202,18 @@ def review_stats(days: int = 7):
     conn = db_connect()
     rows = conn.execute(
         """SELECT a.id, a.created_at, a.result_json, t.outcome, t.r, t.closed_at,
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status IN ('open','closed')) AS filled,
-                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status='shadow') AS shadow
+                  (SELECT COUNT(*) FROM bot_orders o WHERE o.signal_id=a.id AND o.status IN ('open','closed')) AS filled
            FROM analyses a JOIN trades t ON t.analysis_id=a.id ORDER BY a.id"""
     ).fetchall()
     trades = []
-    for aid, created, rj, outcome, r, closed_at, filled, shadow in rows:
+    for aid, created, rj, outcome, r, closed_at, filled in rows:
         if outcome == "No Fill" or r is None:
             continue
         try:
             j = json.loads(rj)
         except (ValueError, TypeError):
             j = {}
-        prof = j.get("profile") or ""
-        kind = "traded" if filled else "shadow" if shadow else "dry run"
-        if prof:
-            kind = "tracked" if shadow else "saved by hand"
+        kind = "traded" if filled else "tracked"
         trades.append(
             {
                 "id": aid,
@@ -3477,7 +3221,7 @@ def review_stats(days: int = 7):
                 "symbol": str(j.get("symbol") or "?"),
                 "side": "buy" if j.get("signal") == "Reversal Up" else "sell",
                 "tf": int(j.get("tf") or 15),
-                "profile": prof,
+                "profile": "",
                 "kind": kind,
                 "r": float(r),
                 "version": j.get("version") or "?",
@@ -3494,7 +3238,7 @@ def review_stats(days: int = 7):
         w = [x for x in g if x["t"] >= since]
         lines.append(
             {
-                "label": PROFILES[prof]["label"] if prof in PROFILES else f"M{tf} line",
+                "label": f"M{tf} line",
                 "tf": tf,
                 "kind": kind,
                 "window": _rblock([x["r"] for x in w]),
@@ -3502,9 +3246,9 @@ def review_stats(days: int = 7):
                 "verdict": forward_verdict([(x["symbol"], x["r"]) for x in g]),
             }
         )
-    states = [ln["verdict"]["state"] for ln in lines if ln["kind"] != "saved by hand"]
+    states = [ln["verdict"]["state"] for ln in lines]
     biggest = max(
-        (ln["all"]["n"] for ln in lines if ln["kind"] != "saved by hand"), default=0
+        (ln["all"]["n"] for ln in lines), default=0
     )
     if "fail" in states:
         fail = next(ln for ln in lines if ln["verdict"]["state"] == "fail")
@@ -3646,7 +3390,7 @@ def review_stats(days: int = 7):
             f"Confirmation watch ({confirm['paired']} signals, all time): entering at once scored "
             f"{i_['sum_r']:+.1f}R over {i_['n']} trades; waiting for a confirmation candle scored {c_['sum_r']:+.1f}R over "
             f"{c_['n']} trades, and cancelled {confirm['cancelled']['n']} setups that entering at once scored "
-            f"{confirm['cancelled']['immediate_sum_r']:+.1f}R on. Tracked only: the bot trades the immediate entry."
+            f"{confirm['cancelled']['immediate_sum_r']:+.1f}R on. The strategy enters after the confirmation; the at-once figure is only for comparison."
         )
     recent = sorted(inwin, key=lambda x: -x["t"])[:12]
     return {
@@ -3671,11 +3415,7 @@ def review_stats(days: int = 7):
                 "side": x["side"],
                 "r": round(x["r"], 2),
                 "kind": x["kind"],
-                "line": (
-                    PROFILES[x["profile"]]["label"]
-                    if x["profile"] in PROFILES
-                    else f"M{x['tf']}"
-                ),
+                "line": f"M{x['tf']}",
             }
             for x in recent
         ],
@@ -3751,19 +3491,18 @@ def bot_stop():
 
 class BotCfg(BaseModel):
     live: bool
-    tps: list[float]
+    tps: list[float] | None = None  # kept for older clients: each signal carries the strategy's own ladder
     symbols: list[str]
     lots: dict[str, float]
     confirm_live: bool = False
     one_campaign: bool | None = None  # None = leave the current value alone
-    shadow_tfs: list[str] | None = None  # tracked timeframes, e.g. ["30", "60"]
-    profiles: list[str] | None = None  # tracked profiles, e.g. ["ext"]
 
 
 @app.post("/api/bot/config", dependencies=[Depends(require_auth)])
 def bot_set_config(c: BotCfg):
-    if not 1 <= len(c.tps) <= MAX_TRADES or any(
-        not (x == 0 or 0.1 <= x <= 20) for x in c.tps
+    if c.tps is not None and (
+        not 1 <= len(c.tps) <= MAX_TRADES
+        or any(not (x == 0 or 0.1 <= x <= 20) for x in c.tps)
     ):
         raise HTTPException(
             422,
@@ -3778,31 +3517,11 @@ def bot_set_config(c: BotCfg):
     if c.live and not now["live"] and not c.confirm_live:
         raise HTTPException(422, "Turning on live trading needs confirmation")
     set_setting("bot_live", "1" if c.live else "0")
-    set_setting(
-        "bot_tps", ",".join(f"{x:g}" for x in sorted(c.tps, key=lambda x: (x == 0, x)))
-    )  # runners last
+    if c.tps is not None:
+        set_setting(
+            "bot_tps", ",".join(f"{x:g}" for x in sorted(c.tps, key=lambda x: (x == 0, x)))
+        )  # runners last
     set_setting("bot_symbols", ",".join(c.symbols))
-    if c.shadow_tfs is not None:
-        primary = int(float(sim_cfg()["struct_tf"]))
-        try:
-            parsed = [parse_shadow(t) for t in c.shadow_tfs]
-        except ValueError as ex:
-            raise HTTPException(
-                422, f"Tracked timeframe '{ex.args[0]}' is not valid. Use 15, 30 or 60"
-            )
-        if primary in parsed:
-            raise HTTPException(
-                422,
-                f"A tracked timeframe must differ from the trading one (M{primary})",
-            )
-        set_setting("bot_shadow_tfs", ",".join(dict.fromkeys(str(t) for t in parsed)))
-    if c.profiles is not None:
-        bad = [x for x in c.profiles if x not in PROFILES]
-        if bad:
-            raise HTTPException(
-                422, f"Unknown profile '{bad[0]}'. Use {', '.join(PROFILES)}"
-            )
-        set_setting("bot_profiles", ",".join(dict.fromkeys(c.profiles)))
     if c.one_campaign is not None:
         set_setting("bot_one_campaign", "1" if c.one_campaign else "0")
     for s, lot in c.lots.items():
@@ -3937,10 +3656,9 @@ def bot_heartbeat(h: Heartbeat, authorization: str = Header(None)):
                     risk = abs(o["entry"] - o["sl"]) or 1
                     op = c.get("price_open") or o["open_price"] or o["entry"]
                     # An old deal can carry the same GS#id as a new order (ids restart after a database reset). A real
-                    # fill is on this order's symbol, near its entry, and a tracked (shadow) order never trades.
+                    # fill is on this order's symbol, near its entry.
                     stale = (
                         o["symbol"] != h.symbol
-                        or o["status"] == "shadow"
                         or not (o["volume"] or 0) > 0
                         or abs(op - o["entry"]) > 3 * risk
                     )

@@ -34,9 +34,8 @@ export const register = (username, password) => req("/api/auth/register", post({
 
 export const getStatus = () => req("/api/status");
 export const getDashboard = () => req("/api/dashboard");
-export const getMarket = ({ tf, n, at, symbol, profile } = {}) => {
+export const getMarket = ({ tf, n, at, symbol } = {}) => {
   const q = new URLSearchParams();
-  if (profile) q.set("profile", profile);
   if (symbol) q.set("symbol", symbol);
   if (tf) q.set("tf", tf);
   if (n) q.set("n", n);

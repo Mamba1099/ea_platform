@@ -13,7 +13,6 @@ import { EntryChips } from "../components/ContextChips";
 import SignalStrip from "../components/sim/SignalStrip";
 import TradeLadder from "../components/sim/TradeLadder";
 import Timeline from "../components/sim/Timeline";
-import { profileName } from "../profiles";
 import MappedRecords from "../components/MappedRecords";
 
 const TFS = [["M5", 5], ["M15", 15], ["M30", 30], ["H1", 60]];
@@ -228,7 +227,6 @@ export default function SimulateScreen() {
                   </span>
                   <span className="text-xs text-slate-400">#{simId} · {res.symbol}{t0 ? ` · signal ${clock(t0).slice(0, 11)}` : ""}</span>
                   {res.locked && <span className="inline-flex items-center gap-1 text-[11px] text-slate-400"><Lock size={11} /> locked in record</span>}
-                  {res.profile && <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-red-500/15 text-red-300">{profileName(res.profile)}{res.tf ? ` · M${res.tf}` : ""}</span>}
                 </div>
                 <h2 className="text-base md:text-lg font-bold mt-1.5 leading-snug">{res.setup ?? (sell ? "Sell setup" : "Buy setup")}</h2>
                 <EntryChips ctx={res.context} />
@@ -324,9 +322,9 @@ export default function SimulateScreen() {
               {tab === "terminal" && <Terminal lines={lines} className="h-64 lg:h-80" />}
               {tab === "setup" && (
                 <div className="space-y-3">
-                  {res.profile && res.params && (
+                  {res.params && (
                     <p className="text-xs text-slate-300 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 leading-relaxed">
-                      Scored under the {profileName(res.profile)} profile: {res.params.tps?.length} orders at {res.params.tps?.map((x) => (x === 0 ? "runner" : `${x}R`)).join(", ")}.
+                      The strategy: {res.params.tps?.length} orders at {res.params.tps?.map((x) => (x === 0 ? "runner" : `${Number(x).toFixed(2).replace(/\.?0+$/, "")}R`)).join(", ")}.
                       Stop to breakeven at {res.params.be_r}R, then trailing {res.params.trail_r}R behind from {res.params.trail_start_r}R. The stop is checked before the target on every candle.
                     </p>
                   )}

@@ -3,13 +3,11 @@ import { useNavigate } from "react-router-dom";
 import { RefreshCw, Loader2, ArrowDown, ArrowUp, Radio, Maximize, Minimize } from "lucide-react";
 import { getMarket, getParity, getSymbols, saveSignal } from "../api";
 import ReplayReport from "../components/ReplayReport";
-import { profileName } from "../profiles";
 import { useStore } from "../store";
 import { useLive } from "../useLive";
 import CandleChart from "../components/CandleChart";
 import { TfStrip, EntryChips } from "../components/ContextChips";
 
-const TFS = [["M5", 5], ["M15", 15], ["M30", 30], ["H1", 60]];
 const fmt = (t) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const ago = (s) => (s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
 
@@ -26,9 +24,6 @@ const resultText = (e) => (e.result === "win" ? `Win +${e.r}R` : e.result === "l
 
 export default function Analysis() {
   const nav = useNavigate();
-  const [tf, setTf] = useState(null);
-  const [profile, setProfile] = useState(null); // null = the strategy settings; "ext" = the tracked profile's pinned rules
-  const [n, setN] = useState("");
   const [atStr, setAtStr] = useState(""); // blank = live
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -49,11 +44,11 @@ export default function Analysis() {
   const load = useCallback((quiet = false) => {
     if (!quiet) setBusy(true);
     setErr("");
-    return getMarket({ tf, n: n ? Number(n) : undefined, at, symbol, profile })
+    return getMarket({ at, symbol })
       .then(setData)
       .catch((e) => { setErr(e.message); setData(null); })
       .finally(() => setBusy(false));
-  }, [tf, n, at, symbol, profile]);
+  }, [at, symbol]);
 
   useEffect(() => { setSel(null); setFocus(null); load(); }, [load]);
   const loadSyms = () => getSymbols().then(setSymbols).catch(() => {});
@@ -83,7 +78,7 @@ export default function Analysis() {
   const simulate = async (e) => {
     setSaving(e.t);
     try {
-      const r = await saveSignal({ entry_t: e.t, at, tf: data.tf, n: data.n, symbol, profile });
+      const r = await saveSignal({ entry_t: e.t, at, tf: data.tf, n: data.n, symbol });
       useStore.getState().setSimId(r.id);
       nav("/app/simulate");
     } catch (x) { setErr(x.message); } finally { setSaving(null); }
@@ -121,18 +116,7 @@ export default function Analysis() {
 
       {/* controls */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 bg-slate-900 border border-slate-800 rounded-xl p-3">
-        <div className="flex items-center gap-1">
-          {TFS.map(([l, m]) => (
-            <button key={l} onClick={() => { setProfile(null); setTf(m); }}
-              className={`px-3 py-1.5 rounded text-xs font-semibold ${!profile && (tf ?? data?.tf) === m ? "bg-blue-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1 sm:border-l sm:border-slate-700 sm:pl-3">
-          {[["ext", "Frozen rules"]].map(([k, l]) => (
-            <button key={k} onClick={() => { setTf(null); setProfile(profile === k ? null : k); }}
-              className={`px-3 py-1.5 rounded text-xs font-semibold ${profile === k ? "bg-red-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
-          ))}
-        </div>
+        <span className="text-xs font-semibold text-slate-300">M{data?.tf ?? 15} · the strategy timeframe</span>
         <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer">
           <input type="checkbox" checked={showLevels} onChange={(e) => setShowLevels(e.target.checked)} className="accent-amber-500" /> Liquidity levels
         </label>
@@ -141,10 +125,6 @@ export default function Analysis() {
         </label>
         <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="Session, premium / discount, room to the next liquidity level and trend or choppy. Descriptive only: none of it blocks an entry">
           <input type="checkbox" checked={showCtx} onChange={(e) => setShowCtx(e.target.checked)} className="accent-amber-500" /> Context chips
-        </label>
-        <label className="flex items-center gap-2 text-xs text-slate-400">Swing
-          <input type="number" min="1" max="10" disabled={!!profile} placeholder={String(data?.n ?? 3)} value={n} onChange={(e) => setN(e.target.value)}
-            className="w-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-200" />
         </label>
         <label className="flex items-center gap-2 text-xs text-slate-400">As of
           <input type="datetime-local" value={atStr} onChange={(e) => setAtStr(e.target.value)}
@@ -213,8 +193,8 @@ export default function Analysis() {
 
           {/* entries */}
           <div className="xl:col-span-2 xl:col-start-1 xl:row-start-2 space-y-3 min-w-0">
-            {profile && <ReplayReport key={profile} profile={profile} label={profileName(profile).toLowerCase()} />}
-            <h2 className="text-sm font-semibold pt-1">Mapped entries ({data.entries.length}){profile ? ` · ${profileName(profile)} rules` : ""}</h2>
+            <ReplayReport profile="main" label="strategy" />
+            <h2 className="text-sm font-semibold pt-1">Mapped entries ({data.entries.length})</h2>
             {data.summary?.all?.settled > 0 && (
               <p className="text-[11px] text-slate-400 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2">
                 Played out in this window: all {data.summary.all.settled} settled entries {data.summary.all.avg_r > 0 ? "+" : ""}{data.summary.all.avg_r}R on average ({data.summary.all.wins} wins, {data.summary.all.losses} losses

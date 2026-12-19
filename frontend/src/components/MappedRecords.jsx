@@ -3,12 +3,10 @@ import { ArrowDown, ArrowUp, Loader2, Play } from "lucide-react";
 import { backfillMapped, downloadMapped, getMappedRecords, saveSignal } from "../api";
 import { useLive } from "../useLive";
 import { dayTime } from "../simMetrics";
-import { profileTag } from "../profiles";
 
 const r2 = (v) => (v == null ? "-" : `${v > 0 ? "+" : ""}${v}R`);
 const OUT = { win: "text-emerald-400", loss: "text-rose-400", be: "text-slate-300", nofill: "text-slate-500", open: "text-amber-300", unknown: "text-slate-500" };
 const OUT_NAME = { win: "Win", loss: "Loss", be: "Break-even", nofill: "No fill", open: "Open", unknown: "No data" };
-const lineKey = (l) => `${l.profile}|${l.tf}`;
 
 const Box = ({ label, value, tone = "text-slate-100", sub }) => (
   <div className="rounded-lg bg-slate-950 border border-slate-800 p-2 min-w-0">
@@ -22,7 +20,6 @@ const Box = ({ label, value, tone = "text-slate-100", sub }) => (
  *  and replay any one of them in the simulator. */
 export default function MappedRecords({ off = 0, onOpen }) {
   const [data, setData] = useState(null);
-  const [line, setLine] = useState("");
   const [symbol, setSymbol] = useState("");
   const [bias, setBias] = useState("all");
   const [days, setDays] = useState(30);
@@ -32,9 +29,8 @@ export default function MappedRecords({ off = 0, onOpen }) {
   const [msg, setMsg] = useState("");
 
   const q = useCallback(() => {
-    const [profile, tf] = line ? line.split("|") : [undefined, undefined];
-    return { profile, tf, symbol, bias, days };
-  }, [line, symbol, bias, days]);
+    return { symbol, bias, days };
+  }, [symbol, bias, days]);
 
   const load = useCallback(() => getMappedRecords(q()).then((d) => { setData(d); setErr(""); }).catch((e) => setErr(e.message)), [q]);
   useEffect(() => { load(); }, [load]);
@@ -43,8 +39,7 @@ export default function MappedRecords({ off = 0, onOpen }) {
   const record = async () => {
     setBusy("record"); setMsg(""); setErr("");
     try {
-      const [profile] = (line || "ext|15").split("|");
-      const r = await backfillMapped(profile === "" ? "main" : profile, 30);
+      const r = await backfillMapped("main", 30);
       setMsg(`Recorded ${r.added} new entries from the last ${r.days} days.`);
       await load();
     } catch (e) { setErr(e.message); }
@@ -54,7 +49,7 @@ export default function MappedRecords({ off = 0, onOpen }) {
   const open = async (row) => {
     setBusy(`row${row.id}`); setErr("");
     try {
-      const s = await saveSignal({ entry_t: row.entry_t, at: row.save_at, tf: row.tf, symbol: row.symbol, profile: row.profile || undefined, trigger: row.profile ? undefined : row.trigger });
+      const s = await saveSignal({ entry_t: row.entry_t, at: row.save_at, tf: row.tf, symbol: row.symbol, trigger: row.trigger });
       onOpen(s.id);
     } catch (e) { setErr(e.message); }
     setBusy("");
@@ -73,10 +68,6 @@ export default function MappedRecords({ off = 0, onOpen }) {
       </div>
 
       <div className="grid grid-cols-2 md:flex md:flex-wrap gap-2">
-        <select value={line} onChange={(e) => setLine(e.target.value)} className={sel}>
-          <option value="">All lines</option>
-          {(data?.lines ?? []).map((l) => <option key={lineKey(l)} value={lineKey(l)}>{l.label} ({l.n})</option>)}
-        </select>
         <select value={symbol} onChange={(e) => setSymbol(e.target.value)} className={sel}>
           <option value="">Both pairs</option><option value="XAUUSD.m">Gold</option><option value="BTCUSD.m">Bitcoin</option>
         </select>
@@ -129,7 +120,7 @@ export default function MappedRecords({ off = 0, onOpen }) {
                     {sell ? <ArrowDown size={13} /> : <ArrowUp size={13} />}{sell ? "SELL" : "BUY"}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="text-slate-200 truncate">{r.label} {Number(r.entry).toFixed(2)} <span className="text-slate-500">· M{r.tf}{r.trigger && r.trigger !== "rejection" ? ` ${r.trigger}` : ""}{r.profile ? ` · ${profileTag(r.profile)}` : ""}</span></p>
+                    <p className="text-slate-200 truncate">{r.label} {Number(r.entry).toFixed(2)} <span className="text-slate-500">· M{r.tf}{r.trigger && r.trigger !== "rejection" ? ` ${r.trigger}` : ""}</span></p>
                     <p className="text-[11px] text-slate-500 truncate">
                       {dayTime(r.time, off)}
                       {r.blocked ? <span className="text-amber-400"> · filtered out</span> : ""}

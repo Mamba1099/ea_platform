@@ -68,6 +68,36 @@ def _shift(hist: list[dict], c: dict, sell: bool, entry: float, atr15: float, R:
     return False
 
 
+def _probe(hist: list[dict], c: dict, sell: bool, entry: float, atr15: float, R: dict) -> tuple[bool, float, float]:
+    """Mirror of _shift that explains itself (it never decides anything): did price retest the entry zone, how far this
+    candle's close is from breaking the level (in M15 ATR, positive = not broken yet), and that level."""
+    seg = hist[-int(R["shift_lookback"]) :] + [c]
+    back = int(R["shift_back"])
+    if sell:
+        p = max(range(len(seg)), key=lambda j: seg[j]["high"])
+        level = min(h["low"] for h in seg[max(0, p - back) : p + 1])
+        zone = 1 <= p < len(seg) - 1 and seg[p]["high"] >= entry - R["retest_atr"] * atr15
+        gap = (c["close"] - level) / atr15 if atr15 else 0.0
+    else:
+        p = min(range(len(seg)), key=lambda j: seg[j]["low"])
+        level = max(h["high"] for h in seg[max(0, p - back) : p + 1])
+        zone = 1 <= p < len(seg) - 1 and seg[p]["low"] <= entry + R["retest_atr"] * atr15
+        gap = (level - c["close"]) / atr15 if atr15 else 0.0
+    return zone, gap, level
+
+
+def _why_missed(retested: bool, gap: float | None, level: float | None) -> str:
+    """The plain-language half of a failed watch: which of the two conditions was not met."""
+    if not retested:
+        return "Price never came back to the entry zone, so there was no retest to confirm."
+    if gap is None or level is None:
+        return "Price came back to the entry zone but the structure shift never formed."
+    return (
+        f"Price came back to the entry zone, but no candle closed beyond {level:.2f}: the closest close was "
+        f"{max(gap, 0):.2f} of an M15 ATR short of it."
+    )
+
+
 def evaluate(
     before: list[dict],
     after: list[dict],
@@ -89,6 +119,7 @@ def evaluate(
     W = int(R["window"])
     a5 = _atr5(before)
     hist = list(before[-int(R["history"]) :])
+    retested, best_gap, best_level = False, None, None  # for the reason when nothing confirms (explains, never decides)
     for i, c in enumerate(after[:W]):
         if c["time"] + 300 > now_b:  # this candle is still forming: wait for it to close
             return {"status": "watching", "checked": i}
@@ -96,10 +127,18 @@ def evaluate(
             return {
                 "status": "cancelled",
                 "checked": i + 1,
-                "why": f"price reached the stop ({sl:.2f}) before any confirmation formed. No entry.",
+                "why": f"price reached the stop ({sl:.2f}) {(i + 1) * 5} minutes in, before any confirmation formed. "
+                + _why_missed(retested, best_gap, best_level)
+                + " No entry.",
             }
         kind = None
         rng = c["high"] - c["low"]
+        if "choch" in forms:
+            zone_ok, gap, level = _probe(hist, c, sell, entry, atr15, R)
+            if zone_ok:
+                retested = True
+                if best_gap is None or gap < best_gap:
+                    best_gap, best_level = gap, level
         if "choch" in forms and _shift(hist, c, sell, entry, atr15, R):
             kind = "choch"
         if kind is None and rng > 0 and forms & {"rejection", "displacement", "engulf"}:
@@ -158,7 +197,11 @@ def evaluate(
                 "ladder": [1.0, round(max(min(r1, 10.0), 1.2), 2), 0.0],
             }
     if len(after) >= W:
-        return {"status": "expired", "checked": W, "why": f"no confirmation within {W * 5} minutes. No entry."}
+        return {
+            "status": "expired",
+            "checked": W,
+            "why": f"no confirmation within {W * 5} minutes. " + _why_missed(retested, best_gap, best_level) + " No entry.",
+        }
     if now_b - signal_t > (W + 8) * 300:
         return {"status": "expired", "checked": len(after), "why": "M5 candles are missing, the watch ended without a result."}
     return {"status": "watching", "checked": len(after)}
@@ -273,7 +316,7 @@ def confirmed_text(
             "<b>Targets</b>",
             *_target_lines(side, px, risk, ladder, leg),
             "",
-            "\U0001f4dd Tracked only for now: the bot still trades the immediate entry.",
+            "\U0001f4cc This is the entry. If the bot is running it places the orders on the next candle.",
             f"<i>Setup #{mapped_id}</i>",
         ]
     )

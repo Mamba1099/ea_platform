@@ -93,7 +93,7 @@ export default function BotScreen() {
     const c = bot.config;
     const next = c.symbols.includes(sym) ? c.symbols.filter((x) => x !== sym) : [...c.symbols, sym];
     if (!next.length) { setErr("Keep at least one pair enabled"); return; }
-    try { setBot(await saveBotCfg({ live: c.live, tps: c.tps, symbols: next, lots: c.lots, one_campaign: c.one_campaign ?? true, shadow_tfs: c.shadow_tfs ?? [], profiles: c.profiles ?? [] })); setErr(""); } catch (e) { setErr(e.message); }
+    try { setBot(await saveBotCfg({ live: c.live, symbols: next, lots: c.lots, one_campaign: c.one_campaign ?? true })); setErr(""); } catch (e) { setErr(e.message); }
   };
   const glowText = { textShadow: "0 0 6px rgba(255,255,255,0.9), 0 0 20px rgba(239,68,68,0.85)" };
   const redGlow = running ? "shadow-[0_0_34px_rgba(239,68,68,0.65)]" : "shadow-[0_0_14px_rgba(239,68,68,0.25)]";
@@ -222,7 +222,7 @@ export default function BotScreen() {
           {(fwd?.groups ?? []).map((g) => (
             <div key={`${g.tf}-${g.kind}`} className="bg-slate-950/60 rounded-lg px-3 py-2 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-slate-200">{g.profile_label ?? `M${g.tf} line`} <span className="font-normal text-slate-500">· {g.profile_label ? `M${g.tf} · frozen rules · ${g.kind}` : g.kind}</span></span>
+                <span className="font-semibold text-slate-200">M{g.tf} strategy <span className="font-normal text-slate-500">· {g.kind === "traded" ? "traded by the bot" : "followed, not traded"}</span></span>
                 <span className={`font-semibold ${g.avg_r > 0 ? "text-emerald-400" : g.avg_r < 0 ? "text-rose-400" : "text-slate-300"}`}>{g.avg_r > 0 ? "+" : ""}{g.avg_r}R{g.ci != null ? ` ±${g.ci}` : ""}</span>
               </div>
               <p className="text-slate-500 mt-0.5">{g.n} trades · {Math.round(g.win * 100)}% wins · total {g.sum_r > 0 ? "+" : ""}{g.sum_r}R · {Math.min(100, Math.round((g.n / (fwd?.need || 800)) * 100))}% of the sample needed</p>
