@@ -51,11 +51,13 @@ const RIGHT_GAP = 4; // empty candle slots kept to the right of the latest candl
  *  bars       M5 bars with `idx` (replay) or already-aggregated candles (analysis, tf = their timeframe)
  *  upto       last idx to show
  *  trade      { direction, level, entry, sl, tp, fillIdx, exitIdx, exitPrice, r, status }
+ *  plan       (Simulate) the story of one setup: mapped, the watch window, the break level, the confirmation, the new entry
+ *  plans      (Analysis) the same story for every recent setup, live; each point is placed by its broker time
  *  focus      { idx, key }: jump to the candle holding `idx` (a new key re-centres the view)
  *  followKey  changing it snaps back to the latest candle and keeps following new ones
  *  trackHead  (replay) when the newest candle moves past the right edge, scroll along with it
  */
-export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, focus, followKey, trackHead, levels, showExt = true }) {
+export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, focus, followKey, trackHead, levels, showExt = true, plan, plans }) {
   const box = useRef();
   const [size, setSize] = useState({ w: 800, h: 420 });
   const [hover, setHover] = useState(null); // { x, y }
@@ -119,8 +121,9 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
     const f = focusRef.current;
     if (!f) return;
     const a = allRef.current;
-    let ci = a.findIndex((c) => f.idx >= c.first && f.idx <= c.last);
-    if (ci < 0) ci = f.idx > (a[a.length - 1]?.last ?? 0) ? a.length - 1 : 0; // not shown yet: the edge of what is
+    let ci = f.t != null ? floorIdx(a, f.t) : a.findIndex((c) => f.idx >= c.first && f.idx <= c.last); // a time or a candle number
+    const edge = a[a.length - 1];
+    if (ci < 0) ci = (f.t != null ? f.t > (edge?.t ?? 0) : f.idx > (edge?.last ?? 0)) ? a.length - 1 : 0; // not shown yet: the edge of what is
     if (!a.length) return;
     const L = live.current;
     const sp = clamp(Math.round(L.defSpan * 0.8), L.minSpan, L.maxSpan);
@@ -192,6 +195,20 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
     }
   };
 
+  // The story of each setup. Every point is placed by its broker time, so the same drawing works on any timeframe.
+  const planList = plans ?? (plan ? [plan] : []);
+  const endT = len ? all[len - 1].t + tf * 60 : 0; // the right edge of the last candle shown
+  const xOfT = (t) => {
+    const k = floorIdx(all, t);
+    return k < 0 ? null : x(k) - step / 2 + clamp((t - all[k].t) / (tf * 60), 0, 1) * step;
+  };
+  const shown = planList.filter((p) => p.live || (p.signal_idx != null && upto >= p.signal_idx));
+  const vis = (p) => ({ // a replay shows a point only once the replay has reached it; a live chart shows them all
+    steps: p.live ? p.steps : p.steps.filter((q) => q.idx == null || q.idx <= upto),
+    confirm: p.confirm && (p.live || upto >= p.confirm.idx) ? p.confirm : null,
+    end: p.end && (p.live || upto >= p.end.idx) ? p.end : null,
+    entry: p.live && p.entry ? p.entry : null,
+  });
   const filled = trade?.fillIdx != null && upto >= trade.fillIdx;
   const exited = trade?.exitIdx != null && trade.exitPrice != null && upto >= trade.exitIdx && trade.status !== "no_fill";
 
@@ -226,7 +243,11 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
   for (let i = i0; i <= i1; i++) { if (all[i].l < lo0) lo0 = all[i].l; if (all[i].h > hi0) hi0 = all[i].h; }
   if (!isFinite(lo0)) { lo0 = all[len - 1].l; hi0 = all[len - 1].h; }
   const rng = hi0 - lo0 || 1;
-  [trade?.level, filled ? trade.entry : null, filled ? trade.sl : null, filled ? trade.tp : null].forEach((v) => {
+  [trade?.level, filled ? trade.entry : null, filled ? trade.sl : null, filled ? trade.tp : null,
+    ...shown.filter((p) => !p.live || p.active).flatMap((p) => {
+      const v = vis(p), st = v.steps[v.steps.length - 1];
+      return [p.mapped.entry, p.mapped.sl, st ? st.level : null, v.entry?.price, v.entry?.sl, ...(v.entry ? p.tps.map((q) => q.price) : [])];
+    })].forEach((v) => {
     if (v != null && v > lo0 - rng * 0.35 && v < hi0 + rng * 0.35) { lo0 = Math.min(lo0, v); hi0 = Math.max(hi0, v); }
   });
   const pad = (hi0 - lo0) * 0.07 || 1;
@@ -307,13 +328,66 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
             );
           })()}
 
+          {/* the story of each setup: the watch window, the mapped entry and stop, the level a close must get beyond, and (live) the new entry */}
+          {shown.map((p, n) => {
+            const v = vis(p), sell = p.side === "sell", faint = p.live && !p.active;
+            const xs = xOfT(p.signal_t);
+            if (xs == null) return null;
+            const xw = xOfT(Math.max(p.signal_t, Math.min(p.window_end_t, endT))) ?? xs;
+            const stopT = v.entry ? v.entry.t : v.end ? v.end.t + 300 : !p.live && p.entry && upto >= p.entry.idx ? p.entry.t : endT;
+            const xm = Math.max(xOfT(Math.min(stopT, endT)) ?? xs, xs + 20);
+            const ln = (key, price, color, label, x1, x2, dash, w = 1.2) => (
+              <g key={key}>
+                <line x1={x1} x2={x2} y1={y(price)} y2={y(price)} stroke={color} strokeWidth={w} strokeDasharray={dash} />
+                {!small && label && <text x={x1 + 6} y={y(price) - 4} fill={color} fontSize={10} fontWeight={600}>{label}</text>}
+              </g>
+            );
+            let d = "";
+            v.steps.forEach((q) => {
+              const xa = xOfT(q.t), xb = xOfT(q.t + 300);
+              if (xa == null || xb == null) return;
+              d += `${d ? " L" : "M"}${xa},${y(q.level)} L${xb},${y(q.level)}`;
+            });
+            const lastS = v.steps[v.steps.length - 1];
+            const live = p.live && p.status === "watching" && lastS; // the level to beat right now
+            const yo = padT + 12 + n * 26;
+            return (
+              <g key={`plan${n}`} opacity={faint ? 0.5 : 1}>
+                <rect x={xs} y={padT} width={Math.max(0, xw - xs)} height={plotH} fill="#38bdf8" opacity={0.06} />
+                <line x1={xs} x2={xs} y1={padT} y2={padT + plotH} stroke="#fbbf24" strokeWidth={1} strokeDasharray="2 4" />
+                <g opacity={v.entry || (!p.live && p.entry && upto >= p.entry.idx) ? 0.55 : 1}>
+                  {ln(`me${n}`, p.mapped.entry, "#fbbf24", `Mapped entry ${p.mapped.entry}`, xs, xm, "2 4")}
+                  {ln(`ms${n}`, p.mapped.sl, "#f43f5e", `Mapped stop ${p.mapped.sl}`, xs, xm, "2 4")}
+                </g>
+                {d && <path d={d} fill="none" stroke="#38bdf8" strokeWidth={1.6} />}
+                {live && <line x1={xOfT(lastS.t + 300) ?? xs} x2={Math.max(xw, xOfT(lastS.t + 300) ?? 0)} y1={y(lastS.level)} y2={y(lastS.level)} stroke="#38bdf8" strokeWidth={1.4} strokeDasharray="3 3" />}
+                {lastS && !small && xOfT(lastS.t) != null && (
+                  <text x={(xOfT(lastS.t + 300) ?? xs) + 4} y={y(lastS.level) - 5} fill="#7dd3fc" fontSize={10} fontWeight={600}>close {sell ? "below" : "above"} {lastS.level}</text>
+                )}
+                <text x={xs + 5} y={yo} fill="#fbbf24" fontSize={10} fontWeight={700}>MAPPED {sell ? "SELL" : "BUY"}</text>
+                <text x={xs + 5} y={yo + 12} fill="#7dd3fc" fontSize={9}>{p.live && p.status === "watching" ? `watching, ${p.minutes_left} min left` : `watched ${p.minutes} min`}</text>
+                {v.entry && (() => {
+                  const x1 = xOfT(v.entry.t) ?? xs;
+                  return (
+                    <g>
+                      {ln(`en${n}`, v.entry.price, "#e2e8f0", `${sell ? "SELL" : "BUY"} ${v.entry.pending ? "at market, about " : ""}${v.entry.price}`, x1, plotW, "6 4", 1.6)}
+                      {ln(`sl${n}`, v.entry.sl, "#f43f5e", `SL ${v.entry.sl} (same stop)`, x1, plotW, "none", 1.6)}
+                      {p.tps.filter((q) => q.price != null).map((q, i) => ln(`tp${n}${i}`, q.price, "#10b981", `TP${i + 1} ${q.r}R ${q.price}`, x1, plotW, "none", 1.4))}
+                    </g>
+                  );
+                })()}
+              </g>
+            );
+          })}
+
           {/* order level until filled, then entry / SL / TP */}
           {trade?.level != null && hline(trade.level, "#fbbf24", `${long ? "Buy" : "Sell"} limit ${trade.level}`, 0, "2 4")}
           {filled && fillK >= 0 && <>
-            {hline(trade.entry, "#94a3b8", `Entry ${trade.entry}`, x(fillK), "6 4")}
+            {hline(trade.entry, "#94a3b8", `${plan ? "New entry" : "Entry"} ${trade.entry}`, x(fillK), "6 4")}
             {trade.sl0 != null && Math.abs(trade.sl0 - trade.sl) > 1e-6 && hline(trade.sl0, "#f43f5e", `SL ${trade.sl0} (start)`, x(fillK), "3 5")}
-            {hline(trade.sl, "#f43f5e", `SL ${trade.sl}`, x(fillK), "none")}
+            {hline(trade.sl, "#f43f5e", `SL ${trade.sl}${plan?.entry && Math.abs(trade.sl - plan.entry.sl) < 1e-6 ? " (same stop)" : ""}`, x(fillK), "none")}
             {trade.tp != null && hline(trade.tp, "#10b981", `TP ${trade.tp}`, x(fillK), "none")}
+            {(trade.tps ?? []).filter((t) => t.price != null && t.price !== trade.tp && t.price > lo && t.price < hi).map((t) => hline(t.price, "#10b981", `TP ${t.r}R ${t.price}`, x(fillK), "none"))}
           </>}
 
           {/* candles (only the ones on screen) */}
@@ -374,6 +448,33 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
             </g>
           )}
 
+          {/* the confirmation candle, or why the setup ended */}
+          {shown.map((p, n) => {
+            const v = vis(p), yo = padT + 38 + n * 26;
+            const out = [];
+            if (v.confirm) {
+              const xc = xOfT(v.confirm.t + 150);
+              if (xc != null) out.push(
+                <g key={`c${n}`} opacity={p.live && !p.active ? 0.5 : 1}>
+                  <line x1={xc} x2={xc} y1={padT} y2={padT + plotH} stroke="#38bdf8" strokeWidth={1} strokeDasharray="4 3" />
+                  <circle cx={xc} cy={y(v.confirm.price)} r={6} fill="none" stroke="#38bdf8" strokeWidth={2} />
+                  <text x={xc + 6} y={yo} fill="#38bdf8" fontSize={10} fontWeight={700}>CONFIRMED{v.confirm.grade ? ` · GRADE ${v.confirm.grade}` : ""}</text>
+                  {!small && <text x={xc + 6} y={yo + 12} fill="#7dd3fc" fontSize={9}>{v.confirm.minutes} min after the signal{v.confirm.room != null ? ` · ${v.confirm.room}R of room` : ""}</text>}
+                </g>,
+              );
+            }
+            if (v.end) {
+              const xe = xOfT(v.end.t + 150), col = v.end.status === "cancelled" ? "#fb7185" : "#94a3b8";
+              if (xe != null) out.push(
+                <g key={`e${n}`} opacity={p.live && !p.active ? 0.6 : 1}>
+                  <line x1={xe} x2={xe} y1={padT} y2={padT + plotH} stroke={col} strokeWidth={1} strokeDasharray="4 3" />
+                  <text x={xe - 6} y={yo} fill={col} fontSize={10} fontWeight={700} textAnchor="end">{v.end.status === "cancelled" ? "CANCELLED, NO TRADE" : "EXPIRED, NO TRADE"}</text>
+                </g>,
+              );
+            }
+            return out;
+          })}
+
           {/* mapped strategy entries (analysis view) */}
           {(entries ?? []).map((e) => {
             const k = idxOfCandle(e.i);
@@ -415,6 +516,15 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
           {tag(trade.sl, "#e11d48", trade.sl.toFixed(1), "sl")}
           {trade.tp != null && tag(trade.tp, "#059669", trade.tp.toFixed(1), "tp")}
         </>}
+
+        {(() => {
+          const lp = shown.filter((p) => p.live && p.active && p.entry).slice(-1)[0];
+          return lp && <>
+            {tag(lp.entry.price, "#475569", lp.entry.price.toFixed(1), "len")}
+            {tag(lp.entry.sl, "#e11d48", lp.entry.sl.toFixed(1), "lsl")}
+            {lp.tps.filter((q) => q.price != null).map((q, i) => tag(q.price, "#059669", q.price.toFixed(1), `ltp${i}`))}
+          </>;
+        })()}
 
         {/* crosshair */}
         {hover && hover.x < plotW && hover.y > padT && hover.y < plotH + padT && !dragging && (

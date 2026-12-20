@@ -13,6 +13,7 @@ import { EntryChips } from "../components/ContextChips";
 import SignalStrip from "../components/sim/SignalStrip";
 import TradeLadder from "../components/sim/TradeLadder";
 import Timeline from "../components/sim/Timeline";
+import Journey from "../components/sim/Journey";
 import MappedRecords from "../components/MappedRecords";
 
 const TFS = [["M5", 5], ["M15", 15], ["M30", 30], ["H1", 60]];
@@ -52,7 +53,7 @@ export default function SimulateScreen() {
     let alive = true;
     setBusy(true); setErr(""); setRes(null); setPlaying(false);
     simulate(simId)
-      .then((r) => { if (!alive) return; setRes(r); setUpto(r.bars?.some((b) => b.idx < 0) ? -1 : (r.bars?.[0]?.idx ?? 0)); setPlaying(r.status !== "waiting"); })
+      .then((r) => { if (!alive) return; setRes(r); setUpto(r.plan?.signal_idx ?? (r.bars?.some((b) => b.idx < 0) ? -1 : (r.bars?.[0]?.idx ?? 0))); setPlaying(r.status !== "waiting"); })
       .catch((e) => alive && setErr(e.message))
       .finally(() => alive && setBusy(false));
     return () => { alive = false; };
@@ -74,7 +75,8 @@ export default function SimulateScreen() {
   useLive(refresh, 10000, running);
 
   const last = res?.bars?.length ? res.bars[res.bars.length - 1].idx : 0;
-  const first = res?.bars?.length ? res.bars[0].idx : 0;
+  const plan = res?.plan;
+  const first = res?.bars?.length ? (plan?.signal_idx != null ? Math.max(res.bars[0].idx, plan.signal_idx - 10) : res.bars[0].idx) : 0;
   const done = !!res && upto >= last;
 
   useEffect(() => {
@@ -99,6 +101,7 @@ export default function SimulateScreen() {
   }, [res, first, last]);
 
   const m = useMemo(() => metrics(res, upto), [res, upto]);
+  const stepNow = useMemo(() => plan?.steps?.filter((s) => s.idx <= upto).at(-1), [plan, upto]);
   // the forming candle is drawn only when the replay is at the head (display only, it never decides the trade)
   const chartBars = useMemo(() => (res?.forming ? [...res.bars, res.forming] : res?.bars), [res]);
   const chartUpto = res?.forming && upto >= last ? res.forming.idx : upto;
@@ -114,9 +117,9 @@ export default function SimulateScreen() {
     return v;
   }, [res, upto]);
   const trade = useMemo(() => res && {
-    direction: res.direction, level: res.level, entry: res.entry, sl: slNow ?? res.sl, sl0: res.sl, tp: res.tp,
+    direction: res.direction, level: plan ? null : res.level, tps: plan?.tps, entry: res.entry, sl: slNow ?? res.sl, sl0: res.sl, tp: res.tp,
     fillIdx: res.fill_idx, exitIdx: res.exit_idx, exitPrice: res.exit_price, r: res.r, status: res.status,
-  }, [res, slNow]);
+  }, [res, slNow, plan]);
 
   const sell = res?.direction === "Reversal Down";
   const win = res?.outcome === "Win";
@@ -132,7 +135,7 @@ export default function SimulateScreen() {
   }
   const heroTone = done && res?.status === "closed" ? (win ? "border-emerald-600 bg-emerald-500/10" : flat ? "border-slate-600 bg-slate-700/30" : "border-rose-600 bg-rose-500/10") : m?.filled ? "border-blue-600/60 bg-blue-500/5" : "border-slate-700 bg-slate-800";
 
-  const marks = res && last > first ? [res.fill_idx != null && ["Fill", res.fill_idx, "bg-blue-400"], res.exit_idx != null && res.status === "closed" && ["Exit", res.exit_idx, win ? "bg-emerald-400" : flat ? "bg-slate-400" : "bg-rose-400"], [ "Signal", 0, "bg-slate-400"]].filter(Boolean) : [];
+  const marks = res && last > first ? [res.fill_idx != null && ["Fill", res.fill_idx, "bg-blue-400"], res.exit_idx != null && res.status === "closed" && ["Exit", res.exit_idx, win ? "bg-emerald-400" : flat ? "bg-slate-400" : "bg-rose-400"], plan?.signal_idx != null ? ["Mapped", plan.signal_idx, "bg-amber-400"] : ["Signal", 0, "bg-slate-400"], plan?.confirm && ["Confirmed", plan.confirm.idx, "bg-sky-400"]].filter(Boolean) : [];
 
   const controls = res?.bars?.length > 0 && (
     <div className="bg-slate-900 border-t border-slate-800 px-3 pt-3 pb-2.5 space-y-2">
@@ -187,7 +190,7 @@ export default function SimulateScreen() {
         </div>
       </div>
       <div className={fs ? "flex-1 min-h-0" : "h-[58dvh] min-h-[360px] md:h-[68dvh] md:min-h-[480px]"}>
-        <CandleChart bars={chartBars} upto={chartUpto} tf={tf} trade={trade} structure={showSt ? res.structure : null} focus={{ idx: 0, key: `${simId}-${res.analysis_id}` }} trackHead />
+        <CandleChart bars={chartBars} upto={chartUpto} tf={tf} trade={trade} structure={showSt ? res.structure : null} plan={plan} focus={{ idx: plan?.signal_idx ?? 0, key: `${simId}-${res.analysis_id}` }} trackHead />
       </div>
       {controls}
       {fs && <Terminal lines={lines} className="h-28 !rounded-none !border-0 !border-t" />}
@@ -259,8 +262,9 @@ export default function SimulateScreen() {
 
             {/* live trade panel */}
             <div className="min-w-0 space-y-3 lg:col-start-3 lg:row-start-1 lg:row-span-2">
+              <Journey res={res} upto={upto} onJump={(i) => { setPlaying(false); setUpto(i); }} />
               <div className="rounded-2xl border border-slate-800 bg-slate-800/60 p-4">
-                <h3 className="text-sm font-semibold mb-3">{m.filled ? "Live trade" : "Order"}</h3>
+                <h3 className="text-sm font-semibold mb-3">{m.filled ? "Live trade" : plan ? "Waiting for the entry" : "Order"}</h3>
                 {m.filled ? (
                   <>
                     <TradeLadder res={res} m={m} />
@@ -288,6 +292,16 @@ export default function SimulateScreen() {
                       </div>
                     )}
                   </>
+                ) : plan ? (
+                  <div className="space-y-2 text-sm">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Stat label="Mapped entry" value={plan.mapped.entry} sub={`stop ${plan.mapped.sl}`} />
+                      <Stat label={`Close ${sell ? "below" : "above"}`} value={stepNow ? stepNow.level : "-"} tone="text-sky-300" sub={stepNow ? `${Math.max(stepNow.gap, 0).toFixed(2)} ATR away` : "after the first candle"} />
+                    </div>
+                    <p className="text-xs text-slate-400">
+                      {upto < plan.signal_idx ? "Before the signal." : plan.end && upto >= plan.end.idx ? `${plan.end.status === "cancelled" ? "Cancelled" : "Expired"}: no trade. Step on to see why.` : "Watching the next candles for the confirmation. Nothing is traded until it forms."}
+                    </p>
+                  </div>
                 ) : (
                   <div className="space-y-2 text-sm">
                     <div className="grid grid-cols-2 gap-2">

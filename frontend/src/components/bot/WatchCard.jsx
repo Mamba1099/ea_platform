@@ -89,6 +89,22 @@ export default function WatchCard() {
           <p className="text-slate-400">After the confirmation (the strategy): {cmp.confirmed.n} trades, <b className="text-slate-200">{sign(cmp.confirmed.sum_r)}{cmp.confirmed.sum_r}R</b>{cmp.confirmed.avg_r != null && ` (${sign(cmp.confirmed.avg_r)}${cmp.confirmed.avg_r}R each ±${cmp.confirmed.ci ?? "?"})`}</p>
           <p className="text-slate-500">Cancelled {cmp.cancelled.n} (entering at once scored {sign(cmp.cancelled.immediate_sum_r)}{cmp.cancelled.immediate_sum_r}R on them) · expired {cmp.expired.n} ({sign(cmp.expired.immediate_sum_r)}{cmp.expired.immediate_sum_r}R at once).
             {" "}By form: {["choch", "displacement", "rejection", "engulf"].filter((k) => cmp.by_kind?.[k]?.n).map((k) => `${{ choch: "structure shift", displacement: "displacement", rejection: "rejection", engulf: "engulfing" }[k]} ${cmp.by_kind[k].n} trades, ${sign(cmp.by_kind[k].avg_r)}${cmp.by_kind[k].avg_r}R`).join(" · ") || "none yet"}.</p>
+          {cmp.by_grade && (cmp.by_grade.A.n > 0 || cmp.by_grade.B.n > 0) && (
+            <div className="border-t border-slate-800 pt-1.5 space-y-0.5">
+              <p className="text-slate-300 font-semibold">Labels recorded for the forward test (nothing is filtered by them)</p>
+              {[["A", "Grade A: 1.2R or more of room left at the entry (full size)"], ["B", "Grade B: less room (about half size)"]].map(([g, t]) => cmp.by_grade[g].n > 0 && (
+                <p key={g} className="text-slate-400">{t}: {cmp.by_grade[g].n} trades, <b className="text-slate-200">{sign(cmp.by_grade[g].sum_r)}{cmp.by_grade[g].sum_r}R</b> ({sign(cmp.by_grade[g].avg_r)}{cmp.by_grade[g].avg_r}R each)</p>
+              ))}
+              {[["d1", "D1 trend"], ["h4", "H4 trend"]].map(([k, name]) => {
+                const w = cmp.by_tag?.[`${k}_with`], a = cmp.by_tag?.[`${k}_against`];
+                return (w?.n > 0 || a?.n > 0) && (
+                  <p key={k} className="text-slate-400">{name}: with it {w.n} trades{w.avg_r != null && ` (${sign(w.avg_r)}${w.avg_r}R each)`} · against it {a.n} trades{a.avg_r != null && ` (${sign(a.avg_r)}${a.avg_r}R each)`}</p>
+                );
+              })}
+              {cmp.by_tag?.late?.n > 0 && <p className="text-slate-400">Signals closing at broker hour 21 or later: {cmp.by_tag.late.n} trades ({sign(cmp.by_tag.late.avg_r)}{cmp.by_tag.late.avg_r}R each) · earlier: {cmp.by_tag.not_late.n} trades ({sign(cmp.by_tag.not_late.avg_r)}{cmp.by_tag.not_late.avg_r}R each)</p>}
+              <p className="text-[11px] text-slate-600">These splits were found on the history, so the history cannot confirm them. Judge them on live trades only, after about 40.</p>
+            </div>
+          )}
           <p className="text-[11px] text-slate-600">Under about 100 signals these differences are inside the margin of error. Do not switch the bot on one good week.</p>
         </div>
       )}
@@ -108,7 +124,7 @@ export default function WatchCard() {
               return (
                 <div key={w.id} className="py-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-300">#{w.id} {w.label} {w.side} · <span className={cls}>{label}{w.kind ? ` (${w.kind})` : ""}</span></span>
+                    <span className="text-slate-300">#{w.id} {w.label} {w.side} · <span className={cls}>{label}{w.kind ? ` (${w.kind})` : ""}</span>{w.grade && <span className={`ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${w.grade === "A" ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>{w.grade}</span>}</span>
                     <span className="text-slate-400 flex-none">{w.status === "confirmed" ? (w.final ? `${sign(w.r)}${w.r?.toFixed(2)}R` : "running") : "no trade"}{w.immediate?.r != null ? ` · at once ${sign(w.immediate.r)}${w.immediate.r}R` : ""}</span>
                   </div>
                   {w.why && <p className="text-[11px] text-slate-500">{w.why}</p>}

@@ -6,6 +6,7 @@ import ReplayReport from "../components/ReplayReport";
 import { useStore } from "../store";
 import { useLive } from "../useLive";
 import CandleChart from "../components/CandleChart";
+import LivePlans from "../components/LivePlans";
 import { TfStrip, EntryChips } from "../components/ContextChips";
 
 const fmt = (t) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
@@ -54,7 +55,7 @@ export default function Analysis() {
   const loadSyms = () => getSymbols().then(setSymbols).catch(() => {});
   useEffect(() => { loadSyms(); }, []);
   useLive(loadSyms, 15000);
-  useLive(() => load(true), 30000, !atStr); // a fixed "as of" time never changes
+  useLive(() => load(true), 15000, !atStr); // a fixed "as of" time never changes; 15 s so a confirmation shows within a candle
 
   // completed candles + the live forming one (display only, the analysis never uses it)
   const bars = useMemo(() => (data ? (data.forming ? [...data.bars, data.forming] : data.bars) : []), [data]);
@@ -157,7 +158,7 @@ export default function Analysis() {
                 </button>
               </div>
               <div className={full ? "flex-1 min-h-0" : "h-[60dvh] min-h-[360px] md:h-[64dvh] md:min-h-[460px]"}>
-                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
+                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} plans={data.plans} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
               </div>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -169,6 +170,7 @@ export default function Analysis() {
 
           {/* report */}
           <div className="xl:col-start-3 xl:row-start-1 xl:row-span-2 space-y-3">
+            <LivePlans plans={data.plans} onShow={(p) => setFocus({ t: p.mapped_t, key: Date.now() })} />
             <div className="rounded-xl border border-slate-700 bg-slate-800 p-4">
               <p className="text-[11px] uppercase tracking-wide text-slate-500">Market report · {data.symbol} · broker time</p>
               <h2 className={`text-lg font-bold mt-1 ${data.structure.bias === "bullish" ? "text-emerald-400" : data.structure.bias === "bearish" ? "text-rose-400" : "text-slate-200"}`}>{rep.headline}</h2>

@@ -590,6 +590,63 @@ def htf_tag(side: str, tf: int, htf: dict) -> str:
     return "mixed" if any(b and b["bias"] != want for _, b in higher[:-1]) else "with"
 
 
+_TREND: dict = {}  # (symbol, tf) -> (built_at, candle times, closes, 20-period EMA): the H4 / D1 trend tags
+
+
+def trend_side(conn, sym: str, tf: int, t: int) -> int | None:
+    """+1 / -1: the last fully closed `tf` candle (240 = H4, 1440 = D1) before broker time `t` closed above / below its
+    20-period EMA. It is recorded with each signal so the forward test can be split by it later. It never filters anything."""
+    key, now = (sym, tf), time.time()
+    c = _TREND.get(key)
+    if c is None or now - c[0] > 900:
+        rows = conn.execute(
+            "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time", (sym,)
+        ).fetchall()
+        cs = agg_bars([dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows], tf)
+        k, ema, em = 2 / 21, None, []
+        for b in cs:
+            ema = b["close"] if ema is None else ema + k * (b["close"] - ema)
+            em.append(ema)
+        c = _TREND[key] = (now, [b["time"] for b in cs], [b["close"] for b in cs], em)
+    _, ts, cl, em = c
+    i = bisect_right(ts, t - tf * 60) - 2
+    return None if i < 5 else (1 if cl[i] > em[i] else -1)
+
+
+def trend_tags(conn, sym: str, side: str, t: int) -> dict:
+    """with / against the H4 and D1 trend, for one signal (None when there is not enough history)."""
+    out = {}
+    for name, tf in (("trend_h4", 240), ("trend_d1", 1440)):
+        s = trend_side(conn, sym, tf, t)
+        out[name] = None if s is None else ("with" if (s > 0) == (side == "buy") else "against")
+    return out
+
+
+_TAGS_DONE = False
+
+
+def backfill_tags() -> int:
+    """Give the signals recorded before the tags existed the same tags (H4 and D1 trend, broker hour), once per start."""
+    global _TAGS_DONE
+    conn, n = db_connect(), 0
+    try:
+        for id_, sym, tf, t, d, cj in conn.execute(
+            "SELECT id, symbol, tf, entry_t, dir, context_json FROM mapped WHERE context_json IS NULL OR context_json NOT LIKE '%trend_d1%'"
+        ).fetchall():
+            ctx = json.loads(cj or "null") or {}
+            ctx.update(trend_tags(conn, sym, "sell" if "down" in (d or "").lower() else "buy", t))
+            ctx["hour_b"] = ((t + tf * 60) // 3600) % 24
+            conn.execute("UPDATE mapped SET context_json=? WHERE id=?", (json.dumps(ctx), id_))
+            n += 1
+        conn.commit()
+        _TAGS_DONE = True
+    finally:
+        conn.close()
+    if n:
+        blog(f"Recorded the H4/D1 trend and broker hour on {n} earlier signals (tags only, nothing is filtered)", "info")
+    return n
+
+
 _REAL_CACHE: dict = {}
 
 
@@ -917,6 +974,8 @@ def market_view(
             "htf_tag": htf_tag(e["side"], tf, htf),
             "session": session_of(((close_b - off) // 3600) % 24),
         }
+        e["context"].update(trend_tags(conn, symbol, e["side"], e["t"]))
+        e["context"]["hour_b"] = (close_b // 3600) % 24
         e["context"].update(mkt.zone_of(e["side"], e.get("depth")) or {})
         e["context"].update(
             mkt.entry_context(
@@ -1006,7 +1065,14 @@ def market(
 ):
     conn = db_connect()
     try:
-        return market_view(conn, sim_cfg(), at or int(time.time()), tf, n, symbol)
+        cfg, as_of = sim_cfg(), at or int(time.time())
+        v = market_view(conn, cfg, as_of, tf, n, symbol)
+        try:
+            v["plans"] = _live_plans(conn, cfg, v, as_of + int(float(cfg["broker_offset_h"]) * 3600))
+        except Exception as ex:  # the chart still works without the live plans
+            blog(f"Live plans failed: {ex}", "warn")
+            v["plans"] = []
+        return v
     finally:
         conn.close()
 
@@ -1713,6 +1779,9 @@ def run_simulation(analysis_id: int):
         an_ = json.loads(a["result_json"])
         out.setdefault("setup", an_.get("setup"))
         out.setdefault("structure", an_.get("structure"))
+        pl = out.get("plan") or {}
+        if out.get("watch") and ("signal_t" not in pl or ((pl.get("confirm") or {}) and "grade" not in pl["confirm"])):
+            out["plan"] = _plan_for_saved(conn, an_, out) or (pl if "signal_t" in pl else None)  # display only; the record is not changed
         if not out.get("context"):
             out["context"] = an_.get("context") or entry_context(
                 conn, sim_cfg(), analysis_id, an_
@@ -2382,6 +2451,107 @@ def confirm_sim(
 _KIND_NAME = {"choch": "a structure shift", "rejection": "a rejection candle", "displacement": "a displacement candle", "engulf": "an engulfing candle"}
 
 
+def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res: dict | None) -> dict:
+    """The story of one setup for the charts: where it was mapped, what the watch checked on each candle, the confirmation
+    candle, and the new entry with its stop and take-profit ladder. Every point carries its broker time (`t`), so any chart
+    can place it whatever its timeframe; Simulate also gets `idx`, its own candle numbers, to drive the replay (`bars` =
+    the replay candles; None for the live Analysis chart). Display only: recomputed from stored candles, never a result."""
+    ev, signal_t, W = cs["ev"], cs["signal_t"], watchmod.WATCH_RULES["window"]
+    idx_of = {b["time"]: b["idx"] for b in bars} if bars else {}
+    n = int(ev.get("checked") or 0)
+    before = _m5_rows(conn, sym, signal_t, desc_limit=watchmod.WATCH_RULES["history"])
+    steps = [
+        {"t": t["time"], "idx": idx_of.get(t["time"]), "level": t["level"], "gap": t["gap"], "retested": t["retested"]}
+        for t in watchmod.trace(before, cs["wafter"], e["side"], e["entry"], cs["atr15"], n)
+    ]  # fmt: skip
+    sell = e["side"] == "sell"
+    plan: dict = {
+        "live": bars is None, "status": ev["status"], "side": e["side"], "minutes": W * 5,
+        "mapped_t": signal_t - 300, "signal_t": signal_t, "window_end_t": signal_t + W * 300,
+        "signal_idx": idx_of.get(signal_t - 300), "first_idx": idx_of.get(signal_t),
+        "last_idx": (idx_of[signal_t] + W - 1) if signal_t in idx_of else None,
+        "mapped": {"entry": e["entry"], "sl": e["sl"], "leg": e.get("leg_extreme")},
+        "steps": steps, "confirm": None, "end": None, "entry": None, "tps": [], "result": None,
+    }  # fmt: skip
+    if ev["status"] == "confirmed":
+        plan["confirm"] = {
+            "t": ev["time"], "idx": idx_of.get(ev["time"]), "price": ev["price"], "kind": ev.get("kind"),
+            "minutes": (ev["time"] - (signal_t - 300)) // 60, "level": steps[-1]["level"] if steps else None,
+            "grade": ev.get("grade"), "room": ev.get("room"),
+        }  # fmt: skip
+    elif ev["status"] in ("cancelled", "expired"):
+        last = steps[-1] if steps else None
+        plan["end"] = {
+            "status": ev["status"], "why": ev.get("why"),
+            "t": last["t"] if last else signal_t, "idx": last["idx"] if last else idx_of.get(signal_t - 300),
+        }  # fmt: skip
+    if res and res.get("fill_idx") is not None:
+        mapped_risk = abs(e["entry"] - e["sl"]) or 1.0
+        fill_t = next((b["time"] for b in (res.get("bars") or []) if b["idx"] == res["fill_idx"]), ev.get("time", 0) + 300)
+        plan["entry"] = {
+            "t": fill_t, "idx": res["fill_idx"], "price": res["entry"], "sl": res.get("sl", e["sl"]),
+            "risk": res.get("risk"), "risk_ratio": round((res.get("risk") or 0) / mapped_risk, 2), "pending": False,
+        }  # fmt: skip
+        plan["tps"] = [
+            {"price": l.get("tp"), "r": l.get("r_target"), "runner": bool(l.get("runner"))} for l in res.get("legs") or []
+        ]
+        if res.get("status") in ("closed", "no_fill"):
+            plan["result"] = {"outcome": res.get("outcome"), "r": res.get("total_r", res.get("r"))}
+    elif ev["status"] == "confirmed":  # confirmed, but the next candle (the market fill) has not closed yet
+        px, risk = ev["price"], abs(ev["price"] - e["sl"])
+        plan["entry"] = {
+            "t": ev["time"] + 300, "idx": None, "price": px, "sl": e["sl"], "risk": round(risk, 2),
+            "risk_ratio": round(risk / (abs(e["entry"] - e["sl"]) or 1.0), 2), "pending": True,
+        }  # fmt: skip
+        plan["tps"] = [
+            {"price": None if not x else round(px + (-1 if sell else 1) * x * risk, 2), "r": x or None, "runner": not x}
+            for x in ev.get("ladder") or []
+        ]
+    return plan
+
+
+def _live_plans(conn, cfg: dict, v: dict, now_b: int) -> list[dict]:
+    """The Analysis chart's live view of every setup the strategy mapped in the last 8 hours (the last 4 that passed the
+    filters): still being watched, confirmed with the new entry, or ended. Same watch and same simulator as everywhere."""
+    tf, sym = int(v["tf"]), v["symbol"]
+    out = []
+    prev_factory, conn.row_factory = conn.row_factory, sqlite3.Row  # the helpers read candles by column name
+    try:
+        for e in [x for x in v["entries"] if not x.get("blocked") and x["t"] + tf * 60 >= now_b - 8 * 3600][-4:]:
+            if e.get("leg_extreme") is None:
+                continue
+            cs = confirm_sim(conn, cfg, sym, e["side"], tf, e["t"], e["entry"], e["sl"], e["leg_extreme"], now_b)
+            if cs["ev"]["status"] == "confirmed" and cs["res"] is not None and not cs["res"].get("bars"):
+                cs["res"] = None  # not enough candles after the confirmation yet
+            p = _build_plan(conn, sym, e, cs, None, cs["res"])
+            left = (cs["signal_t"] + watchmod.WATCH_RULES["window"] * 300 - now_b) // 60
+            p["minutes_left"] = max(0, int(left)) if p["status"] == "watching" else None
+            p["age_min"] = int((now_b - (cs["signal_t"] - 300)) // 60)
+            p["active"] = p["status"] == "watching" or (p["status"] == "confirmed" and p["result"] is None)
+            out.append(p)
+    finally:
+        conn.row_factory = prev_factory
+    return out
+
+
+def _plan_for_saved(conn, analysis: dict, out: dict) -> dict | None:
+    """The chart story for a saved, locked result that was stored before the plan existed. Rebuilt from the same candles;
+    skipped when the watch no longer agrees with what was stored (then the stored record is the only truth)."""
+    try:
+        e, sym, tf = analysis.get("entry") or {}, analysis.get("symbol") or DEFAULT_SYMBOL, int(analysis.get("tf") or 0)
+        if not (e.get("t") and tf and out.get("bars")):
+            return None
+        cfg = sim_cfg()
+        now_b = int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600)
+        cs = confirm_sim(conn, cfg, sym, e["side"], tf, e["t"], e["entry"], e["sl"], e["leg_extreme"], now_b)
+        w = out["watch"]
+        if cs["ev"]["status"] != w.get("status") or cs["ev"].get("time") != w.get("conf_t"):
+            return None
+        return _build_plan(conn, sym, e, cs, out["bars"], out)
+    except Exception:  # a display helper must never break the replay
+        return None
+
+
 def _confirmed_result(
     conn, cfg: dict, sym: str, analysis: dict, imm: dict
 ) -> dict | None:
@@ -2451,7 +2621,8 @@ def _confirmed_result(
         risk = abs(e["entry"] - e["sl"])
         return {**base, "status": "no_fill", "outcome": "No Fill", "r": 0.0, "total_r": 0.0, "bars": bars, "events": events,
                 "risk": round(risk, 2), "atr": round(cs["atr15"], 2), "sl": e["sl"], "reason": ev["status"],
-                "exit_idx": n - 1, "exit_time": last["time"] if last else signal_t, "bars_held": 0}  # fmt: skip
+                "exit_idx": n - 1, "exit_time": last["time"] if last else signal_t, "bars_held": 0,
+                "plan": _build_plan(conn, sym, e, cs, bars, None)}  # fmt: skip
     res = cs["res"]
     if res is None:
         return None
@@ -2467,7 +2638,7 @@ def _confirmed_result(
         {"i": -1, "t": ev["time"], "msg": f"CONFIRMED: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f}, {watch['wait_min']} min after the signal. The entry is taken on the next candle."},
     ]  # fmt: skip
     res["events"] = pre + res.get("events", [])
-    return {**res, "watch": watch, "immediate": _imm_summary(imm)}
+    return {**res, "watch": watch, "immediate": _imm_summary(imm), "plan": _build_plan(conn, sym, e, cs, res["bars"], res)}
 
 
 def place_confirmed(conn, w, ev: dict) -> None:
@@ -2569,7 +2740,10 @@ def watch_tick() -> None:
                 )
                 tg_alert(
                     conn, w["mapped_id"], "confirmed",
-                    watchmod.confirmed_text(label, sym, w["side"], ev["kind"], ev["price"], w["sl"], ev["ladder"], w["leg"], w["mapped_id"]),
+                    watchmod.confirmed_text(
+                        label, sym, w["side"], ev["kind"], ev["price"], w["sl"], ev["ladder"], w["leg"], w["mapped_id"],
+                        ev.get("grade"), ev.get("room"),
+                    ),
                     ev["time"] + 300,
                 )  # fmt: skip
                 place_confirmed(conn, w, ev)
@@ -2628,6 +2802,7 @@ def watch_tick() -> None:
                     watchmod.result_text(
                         SYMBOLS[w["symbol"]]["label"], w["symbol"], w["side"],
                         "win" if r > 0.05 else "loss" if r < -0.05 else "be", r, res.get("entry"), w["mapped_id"],
+                        watchmod.grade_of(w["conf_price"], w["sl"], w["leg"])[0],
                     ),
                     int(res.get("exit_time") or now_b) + 300,
                 )  # fmt: skip
@@ -2642,7 +2817,8 @@ def watch_compare(conn) -> dict:
     prev_factory, conn.row_factory = conn.row_factory, sqlite3.Row  # callers differ: read rows by name either way
     try:
         rows = conn.execute(
-            """SELECT w.status, w.conf_kind, w.r AS wr, m.engine_result AS mres, m.engine_r AS mr
+            """SELECT w.status, w.conf_kind, w.r AS wr, m.engine_result AS mres, m.engine_r AS mr,
+                      w.conf_price, w.sl, w.leg, m.context_json
                FROM watch w JOIN mapped m ON m.id = w.mapped_id WHERE w.final=1 AND m.final=1"""
         ).fetchall()
     finally:
@@ -2675,8 +2851,22 @@ def watch_compare(conn) -> dict:
         )
         for k in ("choch", "displacement", "rejection", "engulf")
     }
+    # the labels recorded for the forward test: the room grade, and the H4 / D1 trend and broker hour of the signal
+    cf = [(r, json.loads(r["context_json"] or "null") or {}) for r in paired if r["status"] == "confirmed"]
+    by_grade = {g: blk([float(r["wr"]) for r, _ in cf if watchmod.grade_of(r["conf_price"], r["sl"], r["leg"])[0] == g]) for g in ("A", "B")}
+    late = lambda c: c.get("hour_b") is not None and c["hour_b"] >= 21  # noqa: E731
+    by_tag = {
+        "d1_with": blk([float(r["wr"]) for r, c in cf if c.get("trend_d1") == "with"]),
+        "d1_against": blk([float(r["wr"]) for r, c in cf if c.get("trend_d1") == "against"]),
+        "h4_with": blk([float(r["wr"]) for r, c in cf if c.get("trend_h4") == "with"]),
+        "h4_against": blk([float(r["wr"]) for r, c in cf if c.get("trend_h4") == "against"]),
+        "late": blk([float(r["wr"]) for r, c in cf if late(c)]),
+        "not_late": blk([float(r["wr"]) for r, c in cf if c.get("hour_b") is not None and not late(c)]),
+    }  # fmt: skip
     return {
         "paired": len(paired),
+        "by_grade": by_grade,
+        "by_tag": by_tag,
         "immediate": blk(imm),
         "confirmed": blk(conf),
         "cancelled": {
@@ -2831,6 +3021,7 @@ def watch_status():
             "id": w["mapped_id"], "symbol": w["symbol"], "label": SYMBOLS[w["symbol"]]["label"], "side": w["side"],
             "status": w["status"], "kind": w["conf_kind"], "why": w["why"], "entry": w["entry"], "sl": w["sl"],
             "conf_price": w["conf_price"], "r": w["r"], "final": bool(w["final"]), "signal_t": w["signal_t"],
+            "grade": watchmod.grade_of(w["conf_price"], w["sl"], w["leg"])[0] if w["conf_price"] else None,
         }  # fmt: skip
         if w["status"] == "watching":
             left = w["signal_t"] + watchmod.WATCH_RULES["window"] * 300 - now_b
@@ -2893,6 +3084,8 @@ def bot_loop():
             else:  # the bot is stopped: still map and record, so the watch, the alerts and the records carry on
                 record_all(cfg)
             auto_simulate_signals()
+            if not _TAGS_DONE:
+                backfill_tags()
             watch_refresh_old()  # replayed history follows the current watch rules
             reconfirm_saved(limit=6)  # saved simulations follow the strategy too
             watch_tick()

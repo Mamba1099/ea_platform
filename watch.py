@@ -35,6 +35,19 @@ WATCH_RULES = {
     "min_risk_atr": 0.2,  # a confirmation this close to the stop is skipped (risk below this many M15 ATR)
 }
 WATCH_MAX_AGE_S = 600  # an alert for an event older than this is not sent (the server was down, it would only mislead)
+GRADE_A_ROOM = 1.2  # a confirmed setup is grade A when the previous extreme is at least this many R (of the NEW risk) away
+
+
+def grade_of(px: float, sl: float, leg: float | None) -> tuple[str | None, float | None]:
+    """Grade a confirmed setup by the room it has left. The mapping checks 1R of room against the MAPPED stop, but the
+    trade enters later with a wider stop, so the room that matters is measured from the real entry. Grade A = at least
+    GRADE_A_ROOM R to the previous extreme (full size); grade B = less (about half size). A label for the trader, not a
+    filter: every confirmed setup is still traded."""
+    risk = abs(px - sl)
+    if not risk or leg is None:
+        return None, None
+    room = abs(px - leg) / risk
+    return ("A" if room >= GRADE_A_ROOM else "B"), round(room, 2)
 
 
 def _atr5(before: list[dict]) -> float:
@@ -84,6 +97,21 @@ def _probe(hist: list[dict], c: dict, sell: bool, entry: float, atr15: float, R:
         zone = 1 <= p < len(seg) - 1 and seg[p]["low"] <= entry + R["retest_atr"] * atr15
         gap = (level - c["close"]) / atr15 if atr15 else 0.0
     return zone, gap, level
+
+
+def trace(before: list[dict], after: list[dict], side: str, entry: float, atr15: float, n: int, rules: dict | None = None) -> list[dict]:
+    """What the watch saw on each of the first `n` candles, for the chart. Explains, never decides: for each candle, did
+    price have a retest of the entry zone, and where is the level a close must get beyond (gap = how far this candle's
+    close is from it, in M15 ATR, positive = not broken yet)."""
+    R = {**WATCH_RULES, **(rules or {})}
+    sell = side == "sell"
+    hist = list(before[-int(R["history"]) :])
+    out = []
+    for c in after[:n]:
+        zone, gap, level = _probe(hist, c, sell, entry, atr15, R)
+        out.append({"time": c["time"], "retested": bool(zone), "gap": round(gap, 3), "level": round(level, 2)})
+        hist.append(c)
+    return out
 
 
 def _why_missed(retested: bool, gap: float | None, level: float | None) -> str:
@@ -194,6 +222,8 @@ def evaluate(
                 "price": px,
                 "risk": risk,
                 "r1": r1,
+                "room": round(r1, 2),
+                "grade": "A" if r1 >= GRADE_A_ROOM else "B",
                 "ladder": [1.0, round(max(min(r1, 10.0), 1.2), 2), 0.0],
             }
     if len(after) >= W:
@@ -219,21 +249,38 @@ def _px(side: str, entry: float, risk: float, r: float) -> float:
 
 
 def _target_lines(
-    side: str, entry: float, risk: float, ladder: list[float], leg: float
+    side: str, entry: float, risk: float, ladder: list[float], leg: float | None
 ) -> list[str]:
-    """One line per take-profit, drawn as a small tree. Prices are in <code> so Telegram shows them in monospace."""
+    """One line per take-profit, drawn as a small tree. Every price is where the order really sits (entry +/- R x risk);
+    the line says so when an order is exactly at the previous extreme, or already past it (the extreme was closer than the
+    order's R). Prices are in <code> so Telegram shows them in monospace."""
+    r_leg = abs(entry - leg) / risk if (leg is not None and risk) else None
     names = []
-    for k, r in enumerate(ladder):
+    for r in ladder:
         if r == 0:
             names.append("Runner (trailing, no fixed target)")
-        elif k == 1 and len(ladder) > 2:
-            names.append(f"Previous extreme  <code>{leg:.2f}</code>")
-        else:
-            names.append(f"{r:g}R  <code>{_px(side, entry, risk, r):.2f}</code>")
+            continue
+        line = f"{r:g}R  <code>{_px(side, entry, risk, r):.2f}</code>"
+        if r_leg is not None:
+            if abs(r - r_leg) <= 0.02:
+                line += "  (previous extreme)"
+            elif r > r_leg:
+                line += f"  (past the previous extreme, <code>{leg:.2f}</code>)"
+        names.append(line)
     return [
         ("\u2514 " if k == len(names) - 1 else "\u251c ") + n
         for k, n in enumerate(names)
     ]
+
+
+def _grade_line(grade: str | None, room: float | None) -> str | None:
+    if not grade or room is None:
+        return None
+    if grade == "A":
+        return f"<b>Grade A</b>  \u00b7  {room:g}R of room to the previous extreme  \u00b7  suggested size: full"
+    return (
+        f"<b>Grade B</b>  \u00b7  only {room:g}R of room to the previous extreme  \u00b7  suggested size: about half"
+    )
 
 
 def _dot(side: str) -> str:
@@ -303,8 +350,13 @@ def confirmed_text(
     ladder: list[float],
     leg: float,
     mapped_id: int,
+    grade: str | None = None,
+    room: float | None = None,
 ) -> str:
     risk = abs(px - sl)
+    if grade is None:
+        grade, room = grade_of(px, sl, leg)
+    gl = _grade_line(grade, room)
     return "\n".join(
         [
             _head("\u2705", f"CONFIRMED {side.upper()}", sym, None, label),
@@ -312,6 +364,7 @@ def confirmed_text(
             "",
             f"<b>Entry about</b>  <code>{px:.2f}</code>",
             f"<b>Stop</b>             <code>{sl:.2f}</code>   (risk {risk:.2f})",
+            *([gl] if gl else []),
             "",
             "<b>Targets</b>",
             *_target_lines(side, px, risk, ladder, leg),
@@ -335,12 +388,14 @@ def ended_text(
     )
 
 
-def result_text(label: str, sym: str, side: str, result: str, r: float, fill: float | None, mapped_id: int) -> str:
+def result_text(
+    label: str, sym: str, side: str, result: str, r: float, fill: float | None, mapped_id: int, grade: str | None = None
+) -> str:
     """The last message of a setup: the confirmed trade has closed. `r` is the average result per order, in R."""
     icon, word = {"win": ("\u2705", "WIN"), "loss": ("\u274c", "LOSS")}.get(result, ("\u2796", "BREAKEVEN"))
     lines = [
         _head(icon, f"TRADE CLOSED {side.upper()}  \u00b7  {word}", sym, None, label),
-        f"Result: <b>{r:+.2f}R</b> per order",
+        f"Result: <b>{r:+.2f}R</b> per order" + (f"  \u00b7  grade {grade}" if grade else ""),
     ]
     if fill:
         lines.append(f"Filled at <code>{fill:.2f}</code>")

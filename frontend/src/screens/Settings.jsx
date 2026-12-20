@@ -80,6 +80,9 @@ export default function SettingsScreen() {
                   there is no trade.</li>
                 <li><b>Entry.</b> A market order on the next candle with three orders: 1R, the previous extreme, and a runner. The stop moves to breakeven
                   at {sim.manage_be_r}R, then trails {sim.manage_trail_r}R behind the best price from {sim.manage_trail_start_r}R.</li>
+                <li><b>Grade.</b> Every confirmed setup is traded, and labelled by the room left at the real entry: grade A has 1.2R or more to the previous
+                  extreme (suggested size: full), grade B has less (about half). It is a label, not a filter. The H4 and D1 trend and the broker hour are
+                  recorded with each signal too, so the forward test can be split later.</li>
               </ol>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 To change any of this, the code is changed and the version number goes up, so every record says which rules produced it.
