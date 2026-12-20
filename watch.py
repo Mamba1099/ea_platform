@@ -333,3 +333,17 @@ def ended_text(
             f"<i>Setup #{mapped_id}</i>",
         ]
     )
+
+
+def result_text(label: str, sym: str, side: str, result: str, r: float, fill: float | None, mapped_id: int) -> str:
+    """The last message of a setup: the confirmed trade has closed. `r` is the average result per order, in R."""
+    icon, word = {"win": ("\u2705", "WIN"), "loss": ("\u274c", "LOSS")}.get(result, ("\u2796", "BREAKEVEN"))
+    lines = [
+        _head(icon, f"TRADE CLOSED {side.upper()}  \u00b7  {word}", sym, None, label),
+        f"Result: <b>{r:+.2f}R</b> per order",
+    ]
+    if fill:
+        lines.append(f"Filled at <code>{fill:.2f}</code>")
+    lines.append(f"<i>Setup #{mapped_id}</i>")
+    return "\n".join(lines)
+

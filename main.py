@@ -2622,6 +2622,15 @@ def watch_tick() -> None:
                 ("win" if r > 0.05 else "loss" if r < -0.05 else "be", r, res.get("entry"), res.get("exit_time"), int(time.time()), w["mapped_id"]),
             )  # fmt: skip
             conn.commit()
+            if res["status"] == "closed":  # the last message of the setup (a no-fill is not a trade)
+                tg_alert(
+                    conn, w["mapped_id"], "result",
+                    watchmod.result_text(
+                        SYMBOLS[w["symbol"]]["label"], w["symbol"], w["side"],
+                        "win" if r > 0.05 else "loss" if r < -0.05 else "be", r, res.get("entry"), w["mapped_id"],
+                    ),
+                    int(res.get("exit_time") or now_b) + 300,
+                )  # fmt: skip
     finally:
         conn.close()
 
