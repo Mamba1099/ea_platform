@@ -2,7 +2,6 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 
 const KIND = { choch: "structure shift", rejection: "rejection candle", displacement: "displacement candle", engulf: "engulfing candle" };
 const num = (v) => (v == null ? "-" : Number(v).toFixed(2));
-const STALE_MIN = 10; // the bot does not place a confirmation older than this
 const GRADE = {
   A: ["Grade A", "bg-emerald-500/20 text-emerald-300", "full size"],
   B: ["Grade B", "bg-amber-500/20 text-amber-300", "about half size"],
@@ -30,8 +29,7 @@ export default function LivePlans({ plans, onShow }) {
         const sell = p.side === "sell";
         const last = p.steps[p.steps.length - 1];
         const sinceConf = p.confirm ? Math.max(0, p.age_min - p.confirm.minutes - 5) : null;
-        const stale = sinceConf != null && sinceConf > STALE_MIN;
-        const tone = p.status === "confirmed" ? (stale ? "border-amber-600/70" : sell ? "border-rose-600" : "border-emerald-600") : p.status === "watching" ? "border-sky-700" : "border-slate-700";
+        const tone = p.status === "confirmed" ? (sell ? "border-rose-600" : "border-emerald-600") : p.status === "watching" ? "border-sky-700" : "border-slate-700";
         return (
           <div key={`${p.signal_t}-${n}`} className={`rounded-lg border ${tone} bg-slate-900/60 p-3 ${p.active ? "" : "opacity-70"}`}>
             <div className="flex items-center justify-between gap-2">
@@ -55,12 +53,20 @@ export default function LivePlans({ plans, onShow }) {
               <div className="mt-2 space-y-2">
                 <p className="text-xs text-slate-300">
                   {KIND[p.confirm.kind] ?? p.confirm.kind}, {p.confirm.minutes} min after the signal{sinceConf != null ? `, confirmed ${sinceConf} min ago` : ""}.{" "}
-                  {p.result ? `Closed: ${p.result.outcome} ${p.result.r > 0 ? "+" : ""}${Number(p.result.r).toFixed(1)}R.` : stale ? `Older than ${STALE_MIN} min: the bot no longer places it. If you enter, use the current price and check the stop.` : p.entry.pending ? "Enter at market on the next candle." : "Entered on the next candle."}
+                  {p.result ? `Closed: ${p.result.outcome} ${p.result.r > 0 ? "+" : ""}${Number(p.result.r).toFixed(1)}R.` : p.entry.pending ? "Enter at market on the next candle." : "Entered on the next candle."}
                 </p>
                 {p.confirm.grade && GRADE[p.confirm.grade] && (
                   <p className="text-xs flex flex-wrap items-center gap-2">
                     <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${GRADE[p.confirm.grade][1]}`}>{GRADE[p.confirm.grade][0]}</span>
                     <span className="text-slate-400">{p.confirm.room}R of room to the previous extreme · suggested size: {GRADE[p.confirm.grade][2]}</span>
+                  </p>
+                )}
+                {p.size && (
+                  <p className="text-xs text-slate-300 bg-slate-950/50 rounded-lg px-2.5 py-1.5">
+                    Suggested size: <b className="text-slate-100">{p.size.lot.toFixed(2)} lot</b> per order x {p.size.orders} orders
+                    {p.size.min_lot_exceeds
+                      ? <span className="text-amber-300"> · the smallest lot already risks about ${Math.round(p.size.risk_usd).toLocaleString()}, more than your ${Math.round(p.size.target_usd).toLocaleString()}</span>
+                      : <span className="text-slate-400"> · about ${Math.round(p.size.risk_usd).toLocaleString()} if all stop out (1R = ${Math.round(p.size.per_order_usd).toLocaleString()} per order){p.size.half ? " · grade B, half size" : ""}</span>}
                   </p>
                 )}
                 <div className="grid grid-cols-3 gap-1.5">
@@ -73,7 +79,7 @@ export default function LivePlans({ plans, onShow }) {
                   })}
                 </div>
                 {p.mapped.leg != null && <p className="text-[11px] text-slate-500">Previous extreme: {num(p.mapped.leg)}.</p>}
-                <p className="text-[11px] text-slate-500">The stop is the mapped stop, {p.entry.risk_ratio}× the mapped risk. Breakeven at 1R, then trail.</p>
+                <p className="text-[11px] text-slate-500">The stop is set from this new entry, just beyond the pullback extreme. Breakeven at 1R, then trail.</p>
               </div>
             )}
 

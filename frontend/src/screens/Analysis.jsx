@@ -8,6 +8,8 @@ import { useLive } from "../useLive";
 import CandleChart from "../components/CandleChart";
 import LivePlans from "../components/LivePlans";
 import { TfStrip, EntryChips } from "../components/ContextChips";
+import BiasBar from "../components/BiasBar";
+import Candidates from "../components/Candidates";
 
 const fmt = (t) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const ago = (s) => (s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
@@ -21,7 +23,14 @@ const RESULT = {
   nofill: "text-slate-400",
 };
 // The score is the SAME simulation the bot trades under (fill model, spread, take-profit ladder, stop management): R is the average per order
-const resultText = (e) => (e.result === "win" ? `Win +${e.r}R` : e.result === "loss" ? `Loss ${e.r}R` : e.result === "be" ? "Break-even" : e.result === "nofill" ? "Not filled" : e.result === "unknown" ? "No data after" : "Open / active");
+const resultText = (e) => (e.result === "win" ? `Win +${e.r}R` : e.result === "loss" ? `Loss ${e.r}R` : e.result === "be" ? "Break-even" : e.result === "nofill" ? (e.watch === "cancelled" || e.watch === "expired" ? "No trade" : "Not filled") : e.result === "unknown" ? "No data after" : "Open / active");
+
+// What the M5 confirmation watch did with a mapped setup: a setup is a place to look, and only counts once it is confirmed
+const watchLine = (e) =>
+  e.watch === "confirmed" ? `Confirmed on M5 (${e.confirm_kind === "choch" ? "structure shift" : e.confirm_kind}) at ${e.confirm_price?.toFixed(2)}, then traded`
+    : e.watch === "watching" ? "Waiting for the M5 confirmation: not traded yet"
+      : e.watch_why ? `No trade: ${e.watch_why.replace(/\s*No entry\.$/, "")}`
+        : e.watch ? "No trade" : null;
 
 export default function Analysis() {
   const nav = useNavigate();
@@ -85,11 +94,15 @@ export default function Analysis() {
     } catch (x) { setErr(x.message); } finally { setSaving(null); }
   };
 
-  const trade = entry && {
-    direction: entry.dir, entry: entry.entry, sl: entry.sl, tp: entry.tp, fillIdx: entry.i, exitIdx: entry.exit_i,
-    exitPrice: entry.exit_price ?? null,
-    r: entry.r, status: entry.result === "open" ? "open" : "closed",
-  };
+  // "Show" draws the trade the strategy really took: the REMAPPED entry after the M5 confirmation (the real fill, the stop, the last fixed
+  // target), not the mapped signal. A setup that was never confirmed has no trade: only its mapped level is marked.
+  const idxAt = (t) => { let r = null; for (const b of bars) { if (b.time <= t) r = b.idx; else break; } return r; };
+  const rm = entry?.remap;
+  const farTp = rm?.legs?.filter((l) => !l.runner && l.price != null).at(-1)?.price ?? null;
+  const trade = entry && (rm
+    ? { direction: entry.dir, entry: rm.fill_price, sl: rm.sl, tp: farTp, fillIdx: idxAt(rm.fill_time ?? rm.time), exitIdx: entry.exit_i, exitPrice: entry.exit_price ?? null,
+        r: entry.r, status: entry.result === "open" ? "open" : "closed" }
+    : { direction: entry.dir, level: entry.entry, sl: entry.sl, fillIdx: null, status: "open" });
   const stale = data && !atStr && data.age_s > 1800;
 
   return (
@@ -106,7 +119,7 @@ export default function Analysis() {
 
       {/* pair switch */}
       <div className="flex gap-2">
-        {(symbols.length ? symbols : [{ symbol: "XAUUSD.m", label: "Gold" }, { symbol: "BTCUSD.m", label: "Bitcoin" }]).map((s) => (
+        {(symbols.length ? symbols : [{ symbol: "BTCUSD.m", label: "Bitcoin" }]).map((s) => (
           <button key={s.symbol} onClick={() => useStore.getState().setSymbol(s.symbol)}
             className={`flex-1 sm:flex-none sm:min-w-44 flex items-center justify-between gap-4 px-4 py-2.5 rounded-xl border text-sm ${symbol === s.symbol ? "bg-blue-600/20 border-blue-500 text-white" : "bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600"}`}>
             <span className="font-semibold">{s.label}</span>
@@ -144,6 +157,7 @@ export default function Analysis() {
         <div className="grid gap-4 xl:grid-cols-3 xl:items-start">
           {/* chart + entries */}
           <div className="xl:col-span-2 xl:col-start-1 xl:row-start-1 space-y-3 min-w-0">
+            <BiasBar bar={data.bias_bar} />
             <div className={full ? "fixed inset-0 z-[60] bg-slate-950 flex flex-col pb-safe" : "rounded-xl overflow-hidden border border-slate-800 bg-slate-950"}>
               <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 text-xs text-slate-400">
                 <span><b className="text-slate-200">{data.symbol.replace(".m", "")}</b> · {data.tf === 60 ? "H1" : `M${data.tf}`} · {data.bars.length} candles · scroll to zoom, drag to move</span>
@@ -158,14 +172,15 @@ export default function Analysis() {
                 </button>
               </div>
               <div className={full ? "flex-1 min-h-0" : "h-[60dvh] min-h-[360px] md:h-[64dvh] md:min-h-[460px]"}>
-                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} plans={data.plans} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
+                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} candidates={data.candidates} plans={data.plans} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
               </div>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
               <b className="text-emerald-400">HH / HL</b> and <b className="text-rose-400">LH / LL</b> are swings; a grey dot is a swing with no break of structure before it.{" "}
               <b className="text-sky-400">Dashed BOS</b> = close through a swing in the trend direction, <b className="text-fuchsia-400">solid MSS</b> = close through the protected level against the trend.
-              Arrows are the strategy entries.
+              Solid arrows are the strategy entries; hollow dashed arrows are internal candidates (tracked only, not traded).
             </p>
+            <Candidates list={data.candidates} onShow={(c) => { setFocus({ idx: c.i, key: Date.now() }); window.scrollTo?.({ top: 0 }); }} />
           </div>
 
           {/* report */}
@@ -200,7 +215,7 @@ export default function Analysis() {
             {data.summary?.all?.settled > 0 && (
               <p className="text-[11px] text-slate-400 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2">
                 Played out in this window: all {data.summary.all.settled} settled entries {data.summary.all.avg_r > 0 ? "+" : ""}{data.summary.all.avg_r}R on average ({data.summary.all.wins} wins, {data.summary.all.losses} losses
-                {data.summary.all.be ? `, ${data.summary.all.be} break-even` : ""}); the {data.summary.passing.settled} that passed the filters (H1 trend agrees, enough room) {data.summary.passing.avg_r > 0 ? "+" : ""}{data.summary.passing.avg_r ?? 0}R. Filtered entries are dimmed below but still played out, so you can see what the filter did.
+                {data.summary.all.be ? `, ${data.summary.all.be} break-even` : ""}); the {data.summary.passing.settled} that passed the filters (H4 trend agrees, enough room) {data.summary.passing.avg_r > 0 ? "+" : ""}{data.summary.passing.avg_r ?? 0}R. Filtered entries are dimmed below but still played out, so you can see what the filter did.
               </p>
             )}
             {!data.entries.length && <p className="text-sm text-slate-500">The strategy found no entry in this window.</p>}
@@ -215,18 +230,39 @@ export default function Analysis() {
                     <span className={`text-xs font-semibold ${RESULT[e.result]}`}>{resultText(e)}</span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1">{fmt(e.t)} · pullback {Math.round(e.depth * 100)}% of leg</p>
+                  {watchLine(e) && <p className={`text-[11px] mt-1 ${e.watch === "confirmed" ? "text-sky-300" : e.watch === "watching" ? "text-amber-300" : "text-slate-400"}`}>{watchLine(e)}</p>}
                   <EntryChips ctx={showCtx ? e.context : null} />
                   <div className="flex flex-wrap gap-1 mt-1.5 text-[11px]">
                     <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200">{e.side === "sell" ? "Lower high validated by an external break" : "Higher low validated by an external break"}</span>
-                    {e.htf && <span className={`px-1.5 py-0.5 rounded ${e.htf.agree ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/15 text-rose-300"}`}>{({ 15: "M15", 30: "M30", 60: "H1" })[e.htf.tf]} {e.htf.bias === "none" ? "no trend" : e.htf.bias}</span>}
+                    {e.htf && <span className={`px-1.5 py-0.5 rounded ${e.htf.agree ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/15 text-rose-300"}`}>{({ 15: "M15", 30: "M30", 60: "H1", 240: "H4" })[e.htf.tf]} {e.htf.bias === "none" ? "no trend" : e.htf.bias}</span>}
                     {e.target_r != null && <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200">target {e.target_r}R</span>}
                   </div>
                   {e.blocked && <p className="text-[11px] text-amber-300 mt-1">Filtered: {e.blocked_why}</p>}
-                  <div className="grid grid-cols-3 gap-2 mt-2 text-xs">
-                    <div><p className="text-slate-500">Entry</p><p className="font-semibold">{e.entry.toFixed(2)}</p></div>
-                    <div><p className="text-slate-500">Stop</p><p className="font-semibold">{e.sl.toFixed(2)}</p></div>
-                    <div><p className="text-slate-500">Target</p><p className="font-semibold">{e.tp.toFixed(2)}</p></div>
-                  </div>
+                  {e.remap ? (
+                    <div className="mt-2 text-xs rounded-lg border border-sky-900/60 bg-sky-500/5 p-2">
+                      <p className="text-[11px] text-slate-400">Mapped at {e.entry.toFixed(2)} and waited (no stop while waiting). Remapped after the M5 confirmation, with the stop set from the new entry just beyond the pullback extreme, and played out from here:</p>
+                      <div className="grid grid-cols-3 gap-2 mt-1.5">
+                        <div><p className="text-slate-500">Entry</p><p className="font-semibold">{e.remap.fill_price.toFixed(2)}</p></div>
+                        <div><p className="text-slate-500">Stop</p><p className="font-semibold">{e.remap.sl.toFixed(2)}</p></div>
+                        <div><p className="text-slate-500">Risk (1R)</p><p className="font-semibold">{e.remap.risk.toFixed(2)}</p></div>
+                      </div>
+                      <ul className="mt-1.5 space-y-0.5 text-[11px] text-slate-400">
+                        {e.remap.legs.map((l, i) => (
+                          <li key={i}>{l.runner ? "Runner (trailing)" : `${l.r}R target ${l.price?.toFixed(2)}`}{" "}
+                            <span className={l.exit_r > 0 ? "text-emerald-400" : l.exit_r < 0 ? "text-rose-400" : "text-slate-300"}>{l.exit_r != null ? `→ ${l.exit_r > 0 ? "+" : ""}${l.exit_r}R` : "→ still open"}</span></li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <div className="mt-2">
+                      <p className="text-[11px] text-slate-500">{e.watch === "watching" ? "Mapped levels, waiting for the confirmation" : e.watch ? "Mapped levels (never traded)" : "Mapped levels"}</p>
+                      <div className="grid grid-cols-3 gap-2 mt-1 text-xs">
+                        <div><p className="text-slate-500">Entry zone</p><p className="font-semibold">{e.entry.toFixed(2)}</p></div>
+                        <div><p className="text-slate-500">Stop</p><p className="font-semibold text-slate-400">set at entry</p></div>
+                        <div><p className="text-slate-500">Previous extreme</p><p className="font-semibold">{e.tp.toFixed(2)}</p></div>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex gap-2 mt-3">
                     <button onClick={() => pick(e)} className="flex-1 text-xs border border-slate-600 rounded-lg py-1.5">Show</button>
                     <button disabled={saving === e.t} onClick={() => simulate(e)} className="flex-1 text-xs bg-blue-600 text-white rounded-lg py-1.5 disabled:opacity-50">

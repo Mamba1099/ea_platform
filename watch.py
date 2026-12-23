@@ -10,8 +10,12 @@ trade direction. The forms it can recognise (rule `forms`):
 Why choch only: on 17 months of signals (188, BTC and gold) the single-candle forms confirmed too many late or weak entries and
 missed moves that never printed that candle; choch kept the stronger setups (see the notes in the project memory). Adding the
 other forms back is one line in WATCH_RULES["forms"].
-If price reaches the stop before a confirmation, the setup is CANCELLED (the "it went the wrong way first" case, no trade). After
-`window` candles with nothing, it EXPIRES.
+There is no stop while the setup waits: the mapped stop is only a reference, price going through it cancels nothing. The setup ends
+only when it confirms, when it EXPIRES (`window` candles with nothing), or when a confirmation forms with the previous extreme
+already behind it (no room left, no trade).
+On a confirmation the setup is REMAPPED: the entry is the confirming close and the stop is set from that new entry, just beyond the
+extreme the pullback made since the signal (`stop_buffer_atr`, never closer than `stop_floor_atr`). The ladder is measured on that
+new risk.
 
 All numbers are frozen here (version WATCH_VERSION). Pure functions only: no database, no clock, so they can be tested against
 plain candle lists.
@@ -21,10 +25,10 @@ from __future__ import annotations
 
 import html
 
-WATCH_VERSION = "w2"
+WATCH_VERSION = "w5"
 WATCH_RULES = {
     "forms": ["choch"],  # which confirmations count: choch, rejection, displacement, engulf
-    "window": 12,  # M5 candles to wait (60 minutes). 24 kept more winners but the late entries were net losers
+    "window": 36,  # M5 candles to wait (3 hours). With no stop while waiting, a longer wait kept finding good entries (the new entry can be far below the mapped zone for a buy, far above it for a sell): over a year 60 min = +0.25R, 120 min = +0.29R, 180 min = +0.30R, 240 min = +0.32R per trade (in-sample)
     "shift_lookback": 24,  # choch: the peak of the retest is searched in the last N candles
     "shift_back": 6,  # choch: the leg that made the peak starts this many candles before it
     "history": 40,  # M5 candles before the signal that evaluate() looks at (callers should pass this many)
@@ -32,15 +36,16 @@ WATCH_RULES = {
     "retest_atr": 0.25,  # rejection: the candle must come back within this many M15 ATR of the entry price
     "disp_atr": 1.0,  # displacement: body of at least this many M5 ATR
     "disp_lookback": 3,  # ... and a close beyond the last N candles
-    "min_risk_atr": 0.2,  # a confirmation this close to the stop is skipped (risk below this many M15 ATR)
+    "stop_buffer_atr": 0.2,  # the NEW stop sits this many M15 ATR beyond the pullback extreme made since the signal was mapped
+    "stop_floor_atr": 0.75,  # ... and never closer to the entry than this (the same floor the mapped stop has)
 }
-WATCH_MAX_AGE_S = 600  # an alert for an event older than this is not sent (the server was down, it would only mislead)
+WATCH_LATE_S = 600  # an alert for an event older than this is still sent, but says how late it is (the server was down or busy)
 GRADE_A_ROOM = 1.2  # a confirmed setup is grade A when the previous extreme is at least this many R (of the NEW risk) away
 
 
 def grade_of(px: float, sl: float, leg: float | None) -> tuple[str | None, float | None]:
     """Grade a confirmed setup by the room it has left. The mapping checks 1R of room against the MAPPED stop, but the
-    trade enters later with a wider stop, so the room that matters is measured from the real entry. Grade A = at least
+    trade enters later with its own, new stop, so the room that matters is measured from the real entry and that stop. Grade A = at least
     GRADE_A_ROOM R to the previous extreme (full size); grade B = less (about half size). A label for the trader, not a
     filter: every confirmed setup is still traded."""
     risk = abs(px - sl)
@@ -151,14 +156,6 @@ def evaluate(
     for i, c in enumerate(after[:W]):
         if c["time"] + 300 > now_b:  # this candle is still forming: wait for it to close
             return {"status": "watching", "checked": i}
-        if (c["high"] >= sl) if sell else (c["low"] <= sl):
-            return {
-                "status": "cancelled",
-                "checked": i + 1,
-                "why": f"price reached the stop ({sl:.2f}) {(i + 1) * 5} minutes in, before any confirmation formed. "
-                + _why_missed(retested, best_gap, best_level)
-                + " No entry.",
-            }
         kind = None
         rng = c["high"] - c["low"]
         if "choch" in forms:
@@ -199,19 +196,18 @@ def evaluate(
         hist.append(c)
         if kind:
             px = c["close"]
-            risk = abs(px - sl)
-            if risk < R["min_risk_atr"] * atr15:
-                return {
-                    "status": "cancelled",
-                    "checked": i + 1,
-                    "why": "a confirmation formed, but it closed too close to the stop to trade. No entry.",
-                }
             if (sell and leg >= px) or ((not sell) and leg <= px):
                 return {
                     "status": "cancelled",
                     "checked": i + 1,
                     "why": "a confirmation formed, but price is already past the previous extreme. No entry.",
                 }
+            # The setup is remapped at the confirmation. There is NO stop before this point (the mapped stop is only a reference:
+            # price going through it does not cancel anything). The stop belongs to the new entry: just beyond the extreme the
+            # pullback made since the signal (the high for a sell, the low for a buy), never closer than the floor.
+            ext = max(b["high"] for b in after[: i + 1]) if sell else min(b["low"] for b in after[: i + 1])
+            risk = max(abs(px - ext) + R["stop_buffer_atr"] * atr15, R["stop_floor_atr"] * atr15)
+            new_sl = px + risk if sell else px - risk
             r1 = abs(px - leg) / risk
             return {
                 "status": "confirmed",
@@ -220,6 +216,9 @@ def evaluate(
                 "kind": kind,
                 "time": c["time"],
                 "price": px,
+                "sl": new_sl,
+                "mapped_sl": sl,
+                "extreme": ext,
                 "risk": risk,
                 "r1": r1,
                 "room": round(r1, 2),
@@ -273,6 +272,21 @@ def _target_lines(
     ]
 
 
+def _size_line(size: dict | None) -> str | None:
+    """The suggested lot, from the dollars the trader chose to risk (a suggestion only: the trader decides)."""
+    if not size:
+        return None
+    if size["min_lot_exceeds"]:
+        return (
+            f"<b>Size</b>  the smallest lot ({size['lot']:.2f}) already risks about ${size['risk_usd']:,.0f} if all "
+            f"{size['orders']} orders stop out, more than your ${size['target_usd']:,.0f}."
+        )
+    return (
+        f"<b>Size</b>  {size['lot']:.2f} lot per order x {size['orders']} orders: about ${size['risk_usd']:,.0f} if all stop out "
+        f"(1R = ${size['per_order_usd']:,.0f} per order)" + (", grade B so half size" if size["half"] else "")
+    )
+
+
 def _grade_line(grade: str | None, room: float | None) -> str | None:
     if not grade or room is None:
         return None
@@ -308,7 +322,6 @@ def mapped_text(
     mapped_id: int,
     window: int,
 ) -> str:
-    risk = abs(entry - sl)
     how = "Lower high" if side == "sell" else "Higher low"
     way = "market shift" if kind == "shift" else "trend continuation"
     lines = [
@@ -316,17 +329,15 @@ def mapped_text(
         f"<i>{how} validated by an external break \u00b7 {way}</i>",
         "",
         f"<b>Entry zone</b>   <code>{entry:.2f}</code>",
-        f"<b>Stop</b>             <code>{sl:.2f}</code>   (risk {risk:.2f})",
-        "",
-        "<b>Targets</b>",
-        *_target_lines(side, entry, risk, ladder, leg),
+        f"<b>Previous extreme</b>   <code>{leg:.2f}</code>   (the first target area)",
+        "<i>No stop yet: the stop and the exact targets are set from the new entry when it confirms.</i>",
     ]
     if h1:
-        lines += ["", f"\U0001f4c8 H1 trend: {_e(h1)}"]
+        lines += ["", f"\U0001f4c8 H4 trend: {_e(h1)}"]
     lines += [
         "",
         f"\u23f3 <b>Not an entry yet.</b> Watching M5 candles for up to {window * 5} min for a structure shift back in the trade "
-        "direction. You get another message when it forms or the setup is cancelled.",
+        "direction. You get another message when it confirms or the watch ends.",
         f"<i>Setup #{mapped_id}</i>",
     ]
     return "\n".join(lines)
@@ -352,19 +363,24 @@ def confirmed_text(
     mapped_id: int,
     grade: str | None = None,
     room: float | None = None,
+    size: dict | None = None,
+    mapped_sl: float | None = None,
 ) -> str:
     risk = abs(px - sl)
     if grade is None:
         grade, room = grade_of(px, sl, leg)
     gl = _grade_line(grade, room)
+    sz = _size_line(size)
     return "\n".join(
         [
             _head("\u2705", f"CONFIRMED {side.upper()}", sym, None, label),
             f"<i>{_e(_CANDLE.get(kind, f'A {kind} candle closed in the trade direction.'))}</i>",
             "",
             f"<b>Entry about</b>  <code>{px:.2f}</code>",
-            f"<b>Stop</b>             <code>{sl:.2f}</code>   (risk {risk:.2f})",
+            f"<b>Stop</b>             <code>{sl:.2f}</code>   (risk {risk:.2f})"
+            + (f"\n<i>set from the new entry, just beyond the pullback extreme (the mapped stop {mapped_sl:.2f} is no longer used)</i>" if mapped_sl is not None and abs(mapped_sl - sl) > 0.005 else ""),
             *([gl] if gl else []),
+            *([sz] if sz else []),
             "",
             "<b>Targets</b>",
             *_target_lines(side, px, risk, ladder, leg),

@@ -12,9 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
+import clock as clockmod
 import config
 import migrations
 import notify
+import sizing
 import strategy
 import watch as watchmod
 from sim import simulate
@@ -22,7 +24,9 @@ from structure import (
     _atr as struct_atr,
     aggregate as agg_bars,
     analyze as struct_analyze,
+    event_trend_series,
     ext_structure,
+    internal_candidates,
     is_gap,
     report as struct_report,
 )
@@ -30,7 +34,7 @@ from structure import (
 import context as mkt
 
 # Bump this whenever a strategy rule changes (strategy.py, structure.py, watch.py), so every saved signal says which rules produced it.
-STRATEGY_VERSION = "2026.12.20-one"  # ONE strategy: external-validated LH/HL setup + M5 structure-shift confirmation + market entry
+STRATEGY_VERSION = "2026.12.23-m15-h4-wait3h"  # ONE strategy: M15 external-validated LH/HL (2 ATR swings) + H4 external bias + M5 structure-shift confirmation (up to 3 h) + market entry; no stop until the entry, then a stop beyond the pullback extreme
 
 # The API explorer (/docs) is off unless ENABLE_DOCS=1 in .env
 _docs = config.flag("ENABLE_DOCS")
@@ -185,10 +189,9 @@ def get_setting(key: str):
 
 
 SYMBOLS = {
-    "XAUUSD.m": {"label": "Gold", "short": "XAU", "point": 0.01, "crypto": False},
     "BTCUSD.m": {"label": "Bitcoin", "short": "BTC", "point": 0.01, "crypto": True},
 }
-DEFAULT_SYMBOL = "XAUUSD.m"
+DEFAULT_SYMBOL = "BTCUSD.m"
 
 
 def pick_symbol(symbol: str | None) -> str:
@@ -339,6 +342,8 @@ def read_root():
 def ingest_bar(bar: BarData, authorization: str = Header(None)):
     if not ea_authorized(authorization):
         raise HTTPException(status_code=401, detail="Invalid API Key")
+    if bar.symbol not in SYMBOLS:  # only Bitcoin is stored; a chart of another symbol is ignored, not an error
+        return {"status": "ignored", "message": "Symbol not tracked"}
     conn = db_connect()
     try:
         cursor = conn.cursor()
@@ -382,6 +387,9 @@ def ingest_bulk(body: BulkBars, authorization: str = Header(None)):
         raise HTTPException(status_code=401, detail="Invalid API Key")
     if len(body.bars) > 2000:
         raise HTTPException(422, "At most 2000 bars per request")
+    body.bars = [b for b in body.bars if b.symbol in SYMBOLS]  # only Bitcoin is stored
+    if not body.bars:
+        return {"status": "ignored", "inserted": 0}
     conn = db_connect()
     try:
         before = conn.total_changes
@@ -488,9 +496,7 @@ def status():
             if is_gap(a, b, crypto, 30 * 60 if crypto else 2 * 3600)
         ]
     conn.close()
-    now = int(time.time()) + int(
-        float(sim_cfg()["broker_offset_h"]) * 3600
-    )  # candle times are on the broker's clock
+    now = int(time.time()) + boff()  # candle times are on the broker's clock
     feeds = [
         {
             "symbol": s,
@@ -502,9 +508,9 @@ def status():
         }
         for s, tf, t, c in rows
     ]
-    # Live if any M5 feed has a bar newer than 15 min (gold is closed on weekends).
+    # Live if any M5 feed has a bar newer than 15 min (Bitcoin trades 24/7).
     live = any(f["age_s"] < 900 for f in feeds)
-    return {"live": live, "feeds": feeds, "analyses": n}
+    return {"live": live, "feeds": feeds, "analyses": n, "clock": clock_state([f["last_bar"] for f in feeds if str(f["timeframe"]) == "5"], feed_live_now())}
 
 
 # ---------------------------------------------------------------- EA signal feed
@@ -520,7 +526,7 @@ def active_signals(authorization: str = Header(None)):
     if not ea_authorized(authorization):
         raise HTTPException(401, "Invalid API Key")
     cutoff = int(time.time()) - 2 * 86400
-    off = int(float(sim_cfg()["broker_offset_h"]) * 3600)
+    bs = broker_setting()
     conn = db_connect()
     conf = {
         (w[0], w[1], w[2]): w[3]
@@ -540,7 +546,7 @@ def active_signals(authorization: str = Header(None)):
     for i, sig, rj, t, n_traded in rows:
         j = json.loads(rj)
         sym = j.get("symbol") or DEFAULT_SYMBOL
-        price = conf.get((sym, t + off, "buy" if sig == "Reversal Up" else "sell"))
+        price = conf.get((sym, t + clockmod.offset_s(bs, t), "buy" if sig == "Reversal Up" else "sell"))
         if price is None:
             continue
         out.append(f"{i};{sig};{price};{t};{sym};{'' if n_traded else 'tracked'}")
@@ -550,20 +556,105 @@ def active_signals(authorization: str = Header(None)):
 # ---------------------------------------------------------------- market structure
 
 
-HTF_NAMES = {15: "M15", 30: "M30", 60: "H1"}
+HTF_NAMES = {15: "M15", 30: "M30", 60: "H1", 240: "H4"}
+HTF_CHIPS = (15, 30, 60, strategy.HTF_MINUTES)  # the higher timeframes shown above the chart's own
 
 
-def session_of(utc_hour: int) -> str:
-    """Rough gold sessions in UTC: Asian 22-07, London 07-12, New York 12-22."""
-    if utc_hour >= 22 or utc_hour < 7:
-        return "asian"
-    return "london" if utc_hour < 12 else "newyork"
+def broker_setting() -> str:
+    """The stored broker-clock setting: "auto" (the default) or a fixed number of hours."""
+    return get_setting("broker_offset_h") or "auto"
+
+
+def boff(cfg: dict | None = None, utc_t: float | None = None) -> int:
+    """Seconds the broker's clock is ahead of UTC (at a UTC moment, default now). Candle times are on that clock."""
+    return clockmod.offset_s(cfg["broker_offset_h"] if cfg else broker_setting(), utc_t)
+
+
+_CLOCK_WARNED = 0.0
+
+
+def feed_live_now() -> bool:
+    """Is the EA reporting a chart right now (so the newest candle is the one forming)?"""
+    return any(a < 120 for a in (link_info().get("sym_age") or {}).values())
+
+
+def clock_state(m5_last_times: list[int], feed_live: bool) -> dict:
+    """Is the broker-clock rule right? While the EA is feeding candles, the newest M5 candle opened 0-5 minutes ago on the broker's
+    clock, so (its time + 2.5 min - now in UTC) rounds to the offset in whole hours. Compared with the rule in use; a disagreement
+    is logged (at most once an hour) because a wrong clock silently shifts the analysis and the watch. Only judged while the EA is
+    live: a feed that stalled for about a whole number of hours would otherwise look like a different clock."""
+    global _CLOCK_WARNED
+    bs, now = broker_setting(), time.time()
+    cur = boff(None, now) / 3600
+    est = None
+    for t in m5_last_times if feed_live else []:
+        d = t + 150 - now
+        k = round(d / 3600)
+        if abs(d - k * 3600) <= 600 and -14 <= k <= 14:
+            est = k
+    ok = est is None or est == cur
+    if not ok and now - _CLOCK_WARNED > 3600:
+        _CLOCK_WARNED = now
+        blog(f"The candle feed says the broker clock is UTC{est:+d} but the app uses UTC{cur:+g}. Set the clock in Settings.", "warn")
+    return {"mode": "auto" if clockmod.is_auto(bs) else "fixed", "offset_h": cur, "feed_offset_h": est, "ok": ok}
+
+
+def session_of(broker_t: float, setting) -> str:
+    """Bitcoin's session at a broker-clock time: us_open, us_late or overnight (New York time, see clock.py)."""
+    return clockmod.session_utc(clockmod.to_utc(setting, broker_t))
+
+
+_H4: dict = {}  # (symbol, clock setting) -> (stamp, the bias timeframe's series): rebuilt when a new candle completes or older M5 candles arrive
+
+
+def h4_series(conn, symbol: str, bs) -> dict | None:
+    """The strategy's bias timeframe (H4, UTC-aligned) built ONCE from the whole M5 history and cached: its candles, the
+    external and internal trend after each candle and the external breaks (strategy.htf_series). It is causal, so a view
+    in the past just looks up the candle that had completed by then; it never sees a later one."""
+    row = conn.execute("SELECT MAX(time) FROM bars WHERE symbol=? AND timeframe='5'", (symbol,)).fetchone()
+    if not row or not row[0]:
+        return None
+    span = strategy.HTF_MINUTES * 60
+    edge = row[0] // span * span  # the newest candle is still forming: only what is before it counts
+    n_before = conn.execute(
+        "SELECT COUNT(*) FROM bars WHERE symbol=? AND timeframe='5' AND time<?", (symbol, edge)
+    ).fetchone()[0]
+    key, stamp = (symbol, str(bs)), (edge, n_before)
+    hit = _H4.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    rows = conn.execute(
+        "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time", (symbol,)
+    ).fetchall()
+    m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows]
+    ser = strategy.htf_series(strategy.htf_candles(m5, bs), SYMBOLS[symbol]["crypto"])
+    _H4[key] = (stamp, ser)
+    return ser
+
+
+def h4_bias(h4: dict | None, upto_t: int) -> dict | None:
+    """The bias timeframe's EXTERNAL structure read from the candles complete by broker time `upto_t`."""
+    if not h4:
+        return None
+    kk = bisect_right(h4["done"], upto_t) - 1
+    if kk < 30:
+        return None
+    pos = bisect_right(h4["ev_i"], kk) - 1
+    last = h4["events"][pos] if pos >= 0 else None
+    return {
+        "bias": {"up": "bullish", "down": "bearish"}.get(h4["trend_at"][kk], "none"),
+        "phase": "shift_pending" if last and last["kind"] == "MSS" else "trend",
+        "internal": {"up": "bullish", "down": "bearish"}.get(h4["int"][kk], "none"),
+    }
 
 
 def htf_bias(
-    m5: list[dict], times: list[int], cut_t: int, tf: int, crypto: bool = False
+    m5: list[dict], times: list[int], cut_t: int, tf: int, crypto: bool = False, h4: dict | None = None
 ) -> dict | None:
-    """EXTERNAL structure bias of timeframe `tf` using only completed M5 bars with time <= cut_t."""
+    """EXTERNAL structure bias of timeframe `tf` using only completed M5 bars with time <= cut_t. The bias timeframe (H4) is
+    read from its cached series (`h4`), the others from the recent M5 candles."""
+    if tf == strategy.HTF_MINUTES:
+        return h4_bias(h4, cut_t + 300)
     k = bisect_right(times, cut_t)
     cs = agg_bars(m5[max(0, k - 3000) : k], tf)
     if len(cs) < 26:
@@ -579,7 +670,7 @@ def htf_bias(
 def htf_tag(side: str, tf: int, htf: dict) -> str:
     """with / mixed / against the higher timeframes (only those above the entry timeframe)."""
     want = "bullish" if side == "buy" else "bearish"
-    higher = [(t, htf.get(HTF_NAMES[t])) for t in (15, 30, 60) if t > tf]
+    higher = [(t, htf.get(HTF_NAMES[t])) for t in HTF_CHIPS if t > tf]
     if not higher:
         return "n/a"
     top = higher[-1][1]
@@ -590,34 +681,39 @@ def htf_tag(side: str, tf: int, htf: dict) -> str:
     return "mixed" if any(b and b["bias"] != want for _, b in higher[:-1]) else "with"
 
 
-_TREND: dict = {}  # (symbol, tf) -> (built_at, candle times, closes, 20-period EMA): the H4 / D1 trend tags
+_TREND: dict = {}  # (symbol, tf, clock setting) -> (built_at, candle times (UTC), closes, 20-period EMA): the H4 / D1 trend tags
 
 
-def trend_side(conn, sym: str, tf: int, t: int) -> int | None:
+def trend_side(conn, sym: str, tf: int, t: int, bs: str | None = None) -> int | None:
     """+1 / -1: the last fully closed `tf` candle (240 = H4, 1440 = D1) before broker time `t` closed above / below its
-    20-period EMA. It is recorded with each signal so the forward test can be split by it later. It never filters anything."""
-    key, now = (sym, tf), time.time()
+    20-period EMA. The candles are UTC-aligned (a D1 candle runs 00:00-24:00 UTC, an H4 candle starts at 00, 04, 08 ... UTC), like the
+    ones on most Bitcoin charts, not the broker's. It is recorded with each signal so the forward test can be split by it later.
+    It never filters anything."""
+    bs = bs or broker_setting()
+    key, now = (sym, tf, str(bs)), time.time()
     c = _TREND.get(key)
     if c is None or now - c[0] > 900:
         rows = conn.execute(
             "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time", (sym,)
         ).fetchall()
-        cs = agg_bars([dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows], tf)
+        cs = agg_bars(
+            [dict(time=clockmod.to_utc(bs, r[0]), open=r[1], high=r[2], low=r[3], close=r[4]) for r in rows], tf
+        )
         k, ema, em = 2 / 21, None, []
         for b in cs:
             ema = b["close"] if ema is None else ema + k * (b["close"] - ema)
             em.append(ema)
         c = _TREND[key] = (now, [b["time"] for b in cs], [b["close"] for b in cs], em)
     _, ts, cl, em = c
-    i = bisect_right(ts, t - tf * 60) - 2
+    i = bisect_right(ts, clockmod.to_utc(bs, t) - tf * 60) - 2
     return None if i < 5 else (1 if cl[i] > em[i] else -1)
 
 
 def trend_tags(conn, sym: str, side: str, t: int) -> dict:
     """with / against the H4 and D1 trend, for one signal (None when there is not enough history)."""
-    out = {}
+    out, bs = {}, broker_setting()
     for name, tf in (("trend_h4", 240), ("trend_d1", 1440)):
-        s = trend_side(conn, sym, tf, t)
+        s = trend_side(conn, sym, tf, t, bs)
         out[name] = None if s is None else ("with" if (s > 0) == (side == "buy") else "against")
     return out
 
@@ -625,17 +721,37 @@ def trend_tags(conn, sym: str, side: str, t: int) -> dict:
 _TAGS_DONE = False
 
 
+TAGS_VERSION = 2  # 2 = Bitcoin clock: UTC-aligned H4/D1 candles, US-based sessions, UTC day and week levels, weekend flag
+
+
 def backfill_tags() -> int:
-    """Give the signals recorded before the tags existed the same tags (H4 and D1 trend, broker hour), once per start."""
+    """Give every saved signal the labels of the current TAGS_VERSION (H4 and D1 trend, broker hour, session, weekend, nearest
+    liquidity), once per start. They are all derived from candles that existed at the time, so re-deriving them is safe, and
+    it keeps the whole forward test on one definition. Labels only: nothing is filtered by them."""
     global _TAGS_DONE
-    conn, n = db_connect(), 0
+    conn, n, bs = db_connect(), 0, broker_setting()
+    to_u = lambda bt: clockmod.to_utc(bs, bt)  # noqa: E731
     try:
-        for id_, sym, tf, t, d, cj in conn.execute(
-            "SELECT id, symbol, tf, entry_t, dir, context_json FROM mapped WHERE context_json IS NULL OR context_json NOT LIKE '%trend_d1%'"
+        for id_, sym, tf, t, d, en, sl, cj in conn.execute(
+            "SELECT id, symbol, tf, entry_t, dir, entry, sl, context_json FROM mapped"
+            f" WHERE context_json IS NULL OR context_json NOT LIKE '%\"tags_v\": {TAGS_VERSION}%'"
         ).fetchall():
             ctx = json.loads(cj or "null") or {}
-            ctx.update(trend_tags(conn, sym, "sell" if "down" in (d or "").lower() else "buy", t))
-            ctx["hour_b"] = ((t + tf * 60) // 3600) % 24
+            side = "sell" if "down" in (d or "").lower() else "buy"
+            close_b = t + tf * 60
+            ctx.update(trend_tags(conn, sym, side, t))
+            ctx["hour_b"] = (close_b // 3600) % 24
+            ctx["session"] = session_of(close_b, bs)
+            ctx["weekend"] = clockmod.is_weekend(to_u(close_b))
+            rows = conn.execute(
+                "SELECT time, open, high, low, close FROM bars WHERE symbol=? AND timeframe='5' AND time<=? ORDER BY time DESC LIMIT 5000",
+                (sym, close_b - 300),
+            ).fetchall()
+            m5 = [dict(zip(("time", "open", "high", "low", "close"), r)) for r in rows][::-1]
+            lv = mkt.liquidity_levels(m5, [b["time"] for b in m5], close_b - 300, to_u, clockmod.session_utc)
+            if en is not None and sl is not None:
+                ctx.update(mkt.entry_context(lv, {"side": side, "entry": en, "sl": sl}))
+            ctx["tags_v"] = TAGS_VERSION
             conn.execute("UPDATE mapped SET context_json=? WHERE id=?", (json.dumps(ctx), id_))
             n += 1
         conn.commit()
@@ -643,7 +759,7 @@ def backfill_tags() -> int:
     finally:
         conn.close()
     if n:
-        blog(f"Recorded the H4/D1 trend and broker hour on {n} earlier signals (tags only, nothing is filtered)", "info")
+        blog(f"Re-labelled {n} saved signals with the Bitcoin clock (UTC-aligned H4/D1, US-based sessions, weekend; labels only, nothing is filtered)", "info")
     return n
 
 
@@ -674,10 +790,27 @@ def _real_one(
     if ev["status"] in ("cancelled", "expired"):
         n = max(1, min(ev.get("checked") or 1, len(c["wafter"])))
         return {
-            "result": "nofill", "r": 0.0, "exit_i": None, "watch": ev["status"],
+            "result": "nofill", "r": 0.0, "exit_i": None, "watch": ev["status"], "watch_why": ev.get("why"),
             "_known": c["wafter"][n - 1]["time"] if c["wafter"] else t_close,
         }, True  # fmt: skip
     got = {"watch": "confirmed", "confirm_kind": ev["kind"], "confirm_t": ev["time"], "confirm_price": ev["price"]}
+    if res is not None and res.get("entry") is not None and res["status"] in ("open", "closed"):
+        # the setup REMAPPED at the confirmation: the real entry, the NEW stop (beyond the pullback extreme), and the ladder re-based on the new risk,
+        # with what each order did. This is the trade the simulation plays, so every screen can draw it instead of the mapped signal.
+        kc = c["kc"]
+        got["remap"] = {
+            "time": ev["time"], "kind": ev["kind"], "price": ev["price"], "grade": ev.get("grade"), "room": ev.get("room"),
+            "fill_time": res.get("fill_time"), "fill_price": res["entry"], "sl": res["sl"], "mapped_sl": e["sl"],
+            "risk": round(abs(res["entry"] - res["sl"]), 2),
+            "legs": [
+                {
+                    "r": lg["r_target"], "runner": lg["runner"], "price": lg["tp"], "outcome": lg.get("outcome"),
+                    "exit_r": lg.get("r"), "exit_price": lg.get("exit_price"),
+                    "exit_time": m5[kc + lg["exit_idx"]]["time"] if lg.get("exit_idx") is not None and kc + lg["exit_idx"] < len(m5) else None,
+                }
+                for lg in (res.get("legs") or [])
+            ],
+        }  # fmt: skip
     if res is None or res["status"] not in ("closed", "no_fill"):
         return {"result": "open", "r": None, "exit_i": None, **got}, False
     if res["status"] == "no_fill":
@@ -763,7 +896,7 @@ def record_mapped(conn, v: dict, profile: str = "", source: str = "live") -> int
     is still open is refreshed until it settles, and a settled outcome is never changed. Returns the number added.
     """
     now, tf, sym, added = int(time.time()), v["tf"], v["symbol"], 0
-    off = int(v["offset_h"] * 3600)
+    bs = broker_setting()
     new_main: list[tuple[int, dict]] = (
         []
     )  # fresh, passing entries of the trading line: they start a confirmation watch
@@ -782,7 +915,7 @@ def record_mapped(conn, v: dict, profile: str = "", source: str = "live") -> int
             e.get("mfe_r"), e.get("mae_r"), e.get("engine_result"), e.get("engine_r"), now,
         )  # fmt: skip
         if row is None:
-            fresh = now - (e["t"] + tf * 60 - off) <= tf * 120 + 300
+            fresh = now - clockmod.to_utc(bs, e["t"] + tf * 60) <= tf * 120 + 300
             cur = conn.execute(
                 "INSERT INTO mapped (symbol, profile, tf, entry_t, dir, trigger, entry, sl, ladder, version, source,"
                 " first_seen, blocked, blocked_why, context_json, result, r, final, fill_price, exit_time, exit_price,"
@@ -911,6 +1044,7 @@ def market_view(
     symbol: str | None = None,
     rows_limit: int = 6000,
     show: int = 600,
+    with_candidates: bool = False,
 ) -> dict:
     """Everything the Analysis tab renders: candles, markings, entries and the written report.
     Built only from COMPLETED M5 bars up to `as_of` (UTC epoch), aggregated to the chosen timeframe.
@@ -923,8 +1057,10 @@ def market_view(
         )
     symbol = pick_symbol(symbol)
     crypto = SYMBOLS[symbol]["crypto"]
-    off = int(float(cfg["broker_offset_h"]) * 3600)
+    bs = cfg["broker_offset_h"]
+    off = boff(cfg, as_of)
     t_b = as_of + off
+    to_u = lambda bt: clockmod.to_utc(bs, bt)  # noqa: E731  (broker-clock time -> UTC epoch)
     rows = conn.execute(
         "SELECT time, open, high, low, close, spread FROM bars WHERE symbol=? AND timeframe='5' AND time<=? ORDER BY time DESC LIMIT ?",
         (symbol, t_b - 300, rows_limit),
@@ -948,7 +1084,20 @@ def market_view(
         "buffer": float(cfg["entry_buffer"]),
         "floor": float(cfg["entry_floor"]),
     }
-    st = struct_analyze(bars, n, rules, crypto, htf_bars=agg_bars(m5, 60), tf=tf)
+    h4 = h4_series(conn, symbol, bs)  # the strategy's bias timeframe, built from the whole history
+    st = struct_analyze(bars, n, rules, crypto, tf=tf, htf_minutes=strategy.HTF_MINUTES, htf_pre=h4)
+    cands: list = []
+    bias_bar = None
+    if with_candidates:  # tracked-only setups from the INTERNAL tier + the bias bar (chart only, never traded or stored)
+        skip = {(e["swing_t"], e["side"]) for e in st["entries"]}
+        cands = internal_candidates(bars, st, rules, crypto, h4, strategy.HTF_MINUTES, tf, skip)
+        itr = event_trend_series(bars, st["events_all"], crypto)[0][-1] if bars else None
+        word = {"up": "bullish", "down": "bearish"}
+        h4_now = h4_bias(h4, t_b)
+        bias_bar = [
+            {"tf": "H4", "ext": (h4_now or {}).get("bias"), "int": (h4_now or {}).get("internal")},
+            {"tf": {5: "M5", 15: "M15", 30: "M30", 60: "H1"}.get(tf, f"M{tf}"), "ext": st.get("bias"), "int": word.get(itr, "none")},
+        ]
     st["events"] = st["ext_events"][-8:]
     first = max(0, len(bars) - show)
     entries = [e for e in st.pop("entries") if e["i"] >= first]
@@ -965,21 +1114,23 @@ def market_view(
         close_b = e["t"] + tf * 60
         cut = close_b - 300
         htf = {
-            HTF_NAMES[t]: htf_bias(m5, m5_times, cut, t, crypto)
-            for t in (15, 30, 60)
+            HTF_NAMES[t]: htf_bias(m5, m5_times, cut, t, crypto, h4)
+            for t in HTF_CHIPS
             if t > tf
         }
         e["context"] = {
             "htf": htf,
             "htf_tag": htf_tag(e["side"], tf, htf),
-            "session": session_of(((close_b - off) // 3600) % 24),
+            "session": session_of(close_b, bs),
         }
         e["context"].update(trend_tags(conn, symbol, e["side"], e["t"]))
         e["context"]["hour_b"] = (close_b // 3600) % 24
+        e["context"]["weekend"] = clockmod.is_weekend(clockmod.to_utc(bs, close_b))
+        e["context"]["tags_v"] = TAGS_VERSION
         e["context"].update(mkt.zone_of(e["side"], e.get("depth")) or {})
         e["context"].update(
             mkt.entry_context(
-                mkt.liquidity_levels(m5, m5_times, cut, off, session_of), e
+                mkt.liquidity_levels(m5, m5_times, cut, to_u, clockmod.session_utc), e
             )
         )
         e["context"]["regime"] = mkt.regime(bars[: e["i"] + 1])
@@ -999,9 +1150,12 @@ def market_view(
             if not bars or fc["time"] > bars[-1]["time"]:
                 forming = dict(fc, idx=len(bars), forming=True)
     htf_now = {
-        HTF_NAMES[t]: htf_bias(m5, m5_times, t_b - 300, t, crypto) for t in (15, 30, 60)
+        HTF_NAMES[t]: htf_bias(m5, m5_times, t_b - 300, t, crypto, h4) for t in HTF_CHIPS
     }
     apply_real_results(entries, bars, m5, m5_times, tf, cfg, symbol)
+    cands = [c for c in cands if c["i"] >= first]
+    if cands:
+        apply_real_results(cands, bars, m5, m5_times, tf, cfg, symbol)
     usable = [e for e in entries if not e.get("blocked")]
     rep = struct_report({**st, "entries": usable, "bars": len(bars)}, tf, htf_now)
     if (
@@ -1017,7 +1171,7 @@ def market_view(
         )
     price_now = bars[-1]["close"]
     atr_now = mkt.atr14(bars)
-    levels_now = mkt.liquidity_levels(m5, m5_times, t_b - 300, off, session_of)
+    levels_now = mkt.liquidity_levels(m5, m5_times, t_b - 300, to_u, clockmod.session_utc)
     levels_now += mkt.equal_levels(st.get("swings") or [], atr_now)
     lg_ = st.get("leg")
     bias_ = st.get("bias")
@@ -1032,7 +1186,7 @@ def market_view(
             and lg_.get("retrace") is not None
             else None
         ),
-        "session": session_of(((t_b - off) // 3600) % 24),
+        "session": session_of(t_b, bs),
         "price": price_now,
         "atr": round(atr_now, 4),
     }
@@ -1045,12 +1199,14 @@ def market_view(
         "tf": tf,
         "n": n,
         "as_of": as_of,
-        "offset_h": float(cfg["broker_offset_h"]),
+        "offset_h": off / 3600,
         "age_s": t_b - rows[0][0],
         "bars": [dict(b, idx=first + k) for k, b in enumerate(bars[first:])],
         "forming": forming,
         "structure": st,
         "entries": entries,
+        "candidates": cands,
+        "bias_bar": bias_bar,
         "report": rep,
         "htf": htf_now,
     }
@@ -1066,9 +1222,9 @@ def market(
     conn = db_connect()
     try:
         cfg, as_of = sim_cfg(), at or int(time.time())
-        v = market_view(conn, cfg, as_of, tf, n, symbol)
+        v = market_view(conn, cfg, as_of, tf, n, symbol, with_candidates=True)
         try:
-            v["plans"] = _live_plans(conn, cfg, v, as_of + int(float(cfg["broker_offset_h"]) * 3600))
+            v["plans"] = _live_plans(conn, cfg, v, as_of + boff(cfg, as_of))
         except Exception as ex:  # the chart still works without the live plans
             blog(f"Live plans failed: {ex}", "warn")
             v["plans"] = []
@@ -1090,7 +1246,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
         "about": "Setups mapped by the engine, entered only after the M5 structure-shift confirmation, with three orders (1R, the previous extreme, a runner), breakeven at 1R and then trailing",
     }
     days = max(1, min(int(days), 90))
-    off = int(float(cfg["broker_offset_h"]) * 3600)
+    bs = cfg["broker_offset_h"]
     per_bar = 1440 // P["tf"]
     conn = db_connect()
     allx, by_sym, trades = [], {}, []
@@ -1112,10 +1268,11 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
                 trades.append(
                     {
                         "symbol": sym,
-                        "time": e["t"] + P["tf"] * 60 - off,
+                        "time": clockmod.to_utc(bs, e["t"] + P["tf"] * 60),
                         "side": e["side"],
                         "entry": round(e["entry"], 2),
-                        "stop": round(e["sl"], 2),
+                        "stop": round(e["remap"]["sl"], 2) if e.get("remap") else None,
+                        "entered_at": round(e["remap"]["fill_price"], 2) if e.get("remap") else None,
                         "ladder_r": e.get("ladder") or [],
                         "session": (e.get("context") or {}).get("session"),
                         "zone": (e.get("context") or {}).get("zone"),
@@ -1123,7 +1280,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
                         "regime": ((e.get("context") or {}).get("regime") or {}).get(
                             "trend"
                         ),
-                        "h1_bias_ok": not e.get("blocked"),
+                        "htf_bias_ok": not e.get("blocked"),
                         "filtered_why": e.get("blocked_why"),
                         "result": e.get("result"),
                         "r": e.get("r"),
@@ -1150,7 +1307,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
                 "zone",
                 "room_r",
                 "regime",
-                "h1_bias_ok",
+                "htf_bias_ok",
                 "filtered_why",
                 "result",
                 "r_per_order",
@@ -1158,7 +1315,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
         )
         for t in trades:
             w.writerow([time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["time"])), t["symbol"], t["side"], t["entry"], t["stop"],
-                        " ".join(f"{x:g}" for x in t["ladder_r"]), t["session"], t["zone"] or "", "" if t["room_r"] is None else t["room_r"], t["regime"] or "", t["h1_bias_ok"], t["filtered_why"] or "", t["result"], "" if t["r"] is None else t["r"]])  # fmt: skip
+                        " ".join(f"{x:g}" for x in t["ladder_r"]), t["session"], t["zone"] or "", "" if t["room_r"] is None else t["room_r"], t["regime"] or "", t["htf_bias_ok"], t["filtered_why"] or "", t["result"], "" if t["r"] is None else t["r"]])  # fmt: skip
         return Response(out.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="goldsync_{profile}_replay.csv"'})  # fmt: skip
     return {
@@ -1173,7 +1330,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
 
 
 def _mapped_rows(conn, profile, symbol, tf, bias, days, limit=None) -> list[dict]:
-    """Recorded mapped entries as dicts, newest first. `bias`: all | passing (passed the H1 trend and room filters) | filtered."""
+    """Recorded mapped entries as dicts, newest first. `bias`: all | passing (passed the H4 trend and room filters) | filtered."""
     q, a = "SELECT * FROM mapped WHERE 1=1", []
     if profile is not None:
         q += " AND profile=?"
@@ -1194,9 +1351,7 @@ def _mapped_rows(conn, profile, symbol, tf, bias, days, limit=None) -> list[dict
     q += " ORDER BY entry_t DESC, id DESC" + (f" LIMIT {int(limit)}" if limit else "")
     cur = conn.execute(q, a)
     cols = [c[0] for c in cur.description]
-    off = int(
-        float(get_setting("broker_offset_h") or SIM_DEFAULTS["broker_offset_h"]) * 3600
-    )
+    bs = broker_setting()
     out = []
     for r in cur.fetchall():
         d = dict(zip(cols, r))
@@ -1209,9 +1364,10 @@ def _mapped_rows(conn, profile, symbol, tf, bias, days, limit=None) -> list[dict
         d["blocked"] = bool(d["blocked"])
         d["final"] = bool(d["final"])
         d["label"] = SYMBOLS.get(d["symbol"], {}).get("label", d["symbol"])
-        d["time"] = (
-            d["entry_t"] + d["tf"] * 60 - off
+        d["time"] = clockmod.to_utc(
+            bs, d["entry_t"] + d["tf"] * 60
         )  # UTC epoch of the entry candle's close
+        d["time_b"] = d["entry_t"] + d["tf"] * 60  # the same moment on the broker's (MT5's) clock, for display
         d["save_at"] = d["time"] + 20
         out.append(d)
     return out
@@ -1259,7 +1415,7 @@ def _mapped_diagnosis(rows: list[dict]) -> dict:
         )
     if flt and d["passing_avg_r"] is not None and d["filtered_avg_r"] is not None:
         notes.append(
-            f"Passed the filters (H1 trend agrees, enough room): {d['passing_avg_r']}R per entry ({len(done)}). Filtered out: {d['filtered_avg_r']}R ({len(flt)})."
+            f"Passed the filters (H4 trend agrees, enough room): {d['passing_avg_r']}R per entry ({len(done)}). Filtered out: {d['filtered_avg_r']}R ({len(flt)})."
         )
     d["notes"] = notes
     return d
@@ -1325,22 +1481,20 @@ def mapped_export(
 
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["entry_time_utc", "symbol", "line", "tf", "trigger", "side", "entry", "stop", "ladder_r", "h1_bias_ok", "filtered_why",
+    w.writerow(["entry_time_utc", "symbol", "line", "tf", "trigger", "side", "mapped_entry", "mapped_stop_reference", "ladder_r", "htf_bias_ok", "filtered_why",
                 "session", "zone", "room_r", "regime", "result", "r", "mfe_r", "mae_r", "fill_price", "exit_time_utc", "exit_price",
                 "engine_result", "engine_r", "source", "version", "settled"])  # fmt: skip
     ts = lambda t: (
         "" if not t else time.strftime("%Y-%m-%d %H:%M", time.gmtime(t))
     )  # noqa: E731
-    off = int(
-        float(get_setting("broker_offset_h") or SIM_DEFAULTS["broker_offset_h"]) * 3600
-    )
+    bs = broker_setting()
     for r in rows:
         c = r["context"]
         w.writerow([ts(r["time"]), r["symbol"], r["profile"] or "main", r["tf"], r["trigger"], r["side"], r["entry"], r["sl"],
                     " ".join(f"{x:g}" for x in r["ladder"]), not r["blocked"], r["blocked_why"] or "", c.get("session", ""),
                     c.get("zone", ""), "" if c.get("room_r") is None else c["room_r"], (c.get("regime") or {}).get("trend", ""),
                     r["result"], "" if r["r"] is None else r["r"], "" if r["mfe_r"] is None else r["mfe_r"],
-                    "" if r["mae_r"] is None else r["mae_r"], r["fill_price"] or "", ts(r["exit_time"] and r["exit_time"] - off),
+                    "" if r["mae_r"] is None else r["mae_r"], r["fill_price"] or "", ts(r["exit_time"] and clockmod.to_utc(bs, r["exit_time"])),
                     r["exit_price"] or "", r["engine_result"] or "", "" if r["engine_r"] is None else r["engine_r"], r["source"],
                     r["version"], r["final"]])  # fmt: skip
     return Response(out.getvalue(), media_type="text/csv",
@@ -1563,7 +1717,7 @@ def symbols():
                 **meta,
                 "price": r[1] if r else None,
                 "age_s": (
-                    (now + int(float(sim_cfg()["broker_offset_h"]) * 3600) - r[0])
+                    (now + boff() - r[0])
                     if r
                     else None
                 ),
@@ -1581,10 +1735,12 @@ def list_analyses():
            FROM analyses a LEFT JOIN trades t ON t.analysis_id = a.id ORDER BY a.id DESC"""
     ).fetchall()
     conn.close()
+    bs = broker_setting()
     return [
         {
             "id": i,
             "created_at": t,
+            "created_b": clockmod.to_broker(bs, t),  # the same moment on the broker's (MT5's) clock, for display
             "signal": sg,
             "result": json.loads(rj),
             "outcome": oc,
@@ -1598,8 +1754,8 @@ def list_analyses():
 
 RUNNER_R = 50.0  # the simulator's name for "no take-profit"
 SIM_DEFAULTS = {
-    "broker_offset_h": "2",  # JustMarkets server time is UTC+2 (winter); a wrong value shifts every candle window
-    "sim_symbol": "XAUUSD.m",
+    "broker_offset_h": "auto",  # "auto" = the broker's EET/EEST clock (UTC+2 winter, UTC+3 summer, see clock.py) or a fixed number of hours
+    "sim_symbol": "BTCUSD.m",
     "sim_point": "0.01",
     "sim_atr_mult": "1.0",
     **strategy.STRATEGY_CFG,  # the strategy itself is fixed (strategy.py), never a setting
@@ -1629,13 +1785,14 @@ def sim_cfg() -> dict:
 
 
 class SimCfg(BaseModel):
-    broker_offset_h: float  # the only setting left: it describes the broker, not the strategy
+    broker_offset_h: str  # "auto" (the broker's EET/EEST clock) or a fixed number of hours; it describes the broker, not the strategy
 
 
 @app.get("/api/settings/sim", dependencies=[Depends(require_auth)])
 def read_sim_cfg():
     return {
         **sim_cfg(),
+        "broker_offset_now_h": boff() / 3600,  # what the clock is right now (the automatic rule gives 2 in winter, 3 in summer)
         "strategy_version": STRATEGY_VERSION,
         "watch": {**watchmod.WATCH_RULES, "version": watchmod.WATCH_VERSION},
     }
@@ -1643,9 +1800,16 @@ def read_sim_cfg():
 
 @app.post("/api/settings/sim", dependencies=[Depends(require_auth)])
 def write_sim_cfg(c: SimCfg):
-    if not -14 <= c.broker_offset_h <= 14:
-        raise HTTPException(422, "The broker clock offset must be between -14 and 14 hours")
-    set_setting("broker_offset_h", str(c.broker_offset_h))
+    v = c.broker_offset_h.strip().lower()
+    if v != "auto":
+        try:
+            ok = -14 <= float(v) <= 14
+        except ValueError:
+            ok = False
+        if not ok:
+            raise HTTPException(422, "The broker clock is 'auto' or a fixed offset between -14 and 14 hours")
+        v = str(float(v))
+    set_setting("broker_offset_h", v)
     return read_sim_cfg()
 
 
@@ -1675,57 +1839,57 @@ def _simulate_analysis(conn, a) -> dict:
     analysis = json.loads(a["result_json"])
     cfg = sim_cfg()
     sym = analysis.get("symbol") or DEFAULT_SYMBOL
-    level = analysis["level"]
-    t0 = a["created_at"] + int(
-        float(cfg["broker_offset_h"]) * 3600
-    )  # UTC -> broker clock
-    cols = "time, open, high, low, close, spread"
-    q = f"SELECT {cols} FROM bars WHERE symbol=? AND timeframe='5' AND time"
-    before = [
-        dict(r)
-        for r in conn.execute(q + " < ? ORDER BY time DESC LIMIT 900", (sym, t0))
-    ][::-1]
-    after = [
-        dict(r)
-        for r in conn.execute(
-            q + " >= ? AND time <= ? ORDER BY time LIMIT 2000",
-            (
-                sym,
-                t0,
-                int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600) - 300,
-            ),
-        )
-    ]
-    try:
-        res = simulate(
-            before,
-            after,
-            a["signal"],
-            level,
-            float(cfg["sim_atr_mult"]),
-            float(cfg["sim_rr"]),
-            SYMBOLS[sym]["point"],
-            int(float(cfg["sim_fill_bars"])),
-            analysis.get("sl"),
-            cfg["entry_mode"],
-            sim_tps(analysis.get("tps_r")),
-            **manage_args(cfg),
-        )
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    if after and after[0]["time"] - t0 > 1800:
-        res.setdefault("events", []).insert(
-            0,
-            {
-                "i": 0,
-                "t": after[0]["time"],
-                "msg": f"WARNING: first available bar is {(after[0]['time'] - t0) // 60} min after the signal (data gap)",
-            },
-        )
-    entry_model = "immediate"  # only for an old signal that did not keep what the watch needs
-    cres = _confirmed_result(conn, cfg, sym, analysis, res)
-    if cres is not None:
-        res, entry_model = cres, "confirmed"
+    # The strategy: the setup is mapped (no stop yet), the confirmation is waited for, and only then is there a trade, with its own stop.
+    # Nothing is simulated at the mapped entry. Only an old signal that did not keep what the watch needs falls back to the classic run.
+    entry_model = "confirmed"
+    res = _confirmed_result(conn, cfg, sym, analysis)
+    if res is None:
+        entry_model = "immediate"
+        level = analysis["level"]
+        t0 = clockmod.to_broker(cfg["broker_offset_h"], a["created_at"])  # UTC -> broker clock
+        cols = "time, open, high, low, close, spread"
+        q = f"SELECT {cols} FROM bars WHERE symbol=? AND timeframe='5' AND time"
+        before = [
+            dict(r)
+            for r in conn.execute(q + " < ? ORDER BY time DESC LIMIT 900", (sym, t0))
+        ][::-1]
+        after = [
+            dict(r)
+            for r in conn.execute(
+                q + " >= ? AND time <= ? ORDER BY time LIMIT 2000",
+                (
+                    sym,
+                    t0,
+                    int(time.time()) + boff(cfg) - 300,
+                ),
+            )
+        ]
+        try:
+            res = simulate(
+                before,
+                after,
+                a["signal"],
+                level,
+                float(cfg["sim_atr_mult"]),
+                float(cfg["sim_rr"]),
+                SYMBOLS[sym]["point"],
+                int(float(cfg["sim_fill_bars"])),
+                analysis.get("sl"),
+                cfg["entry_mode"],
+                sim_tps(analysis.get("tps_r")),
+                **manage_args(cfg),
+            )
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        if after and after[0]["time"] - t0 > 1800:
+            res.setdefault("events", []).insert(
+                0,
+                {
+                    "i": 0,
+                    "t": after[0]["time"],
+                    "msg": f"WARNING: first available bar is {(after[0]['time'] - t0) // 60} min after the signal (data gap)",
+                },
+            )
     res.update(
         analysis_id=a["id"],
         setup=analysis.get("setup"),
@@ -1746,7 +1910,7 @@ def _simulate_analysis(conn, a) -> dict:
     if res["status"] not in ("closed", "no_fill"):
         # a trade that is still running: show the candle that is forming right now (display only, the result
         # above is decided on closed candles only, so a candle that has not finished can never close a trade)
-        now_b = int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600)
+        now_b = int(time.time()) + boff(cfg)
         fr = conn.execute(
             "SELECT time, open, high, low, close, spread FROM bars WHERE symbol=? AND timeframe='5' AND time>? AND time<=? ORDER BY time DESC LIMIT 1",
             (sym, now_b - 300, now_b),
@@ -1924,7 +2088,7 @@ def entry_context(conn, cfg: dict, aid: int, j: dict) -> dict | None:
         return _CTX_CACHE[aid]
     e, ctx = j.get("entry"), None
     if e and j.get("tf"):
-        tf, off = int(j["tf"]), int(float(cfg["broker_offset_h"]) * 3600)
+        tf = int(j["tf"])
         close_b = e["t"] + tf * 60
         sym = j.get("symbol") or DEFAULT_SYMBOL
         crypto = SYMBOLS.get(sym, SYMBOLS[DEFAULT_SYMBOL])["crypto"]
@@ -1936,15 +2100,16 @@ def entry_context(conn, cfg: dict, aid: int, j: dict) -> dict | None:
             ::-1
         ]
         times = [b["time"] for b in m5]
+        h4 = h4_series(conn, sym, cfg["broker_offset_h"])
         htf = {
-            HTF_NAMES[t]: htf_bias(m5, times, close_b - 300, t, crypto)
-            for t in (15, 30, 60)
+            HTF_NAMES[t]: htf_bias(m5, times, close_b - 300, t, crypto, h4)
+            for t in HTF_CHIPS
             if t > tf
         }
         ctx = {
             "htf": htf,
             "htf_tag": htf_tag(e["side"], tf, htf),
-            "session": session_of(((close_b - off) // 3600) % 24),
+            "session": session_of(close_b, cfg["broker_offset_h"]),
         }
     _CTX_CACHE[aid] = ctx
     return ctx
@@ -2050,9 +2215,10 @@ BOT_DEFAULTS = {
     "bot_running": "0",
     "bot_live": "0",  # 0 = dry run (records and logs only), 1 = send real orders to MT5
     "bot_tps": "1,2,3",  # take-profit in R for each order of a signal; its length is the trades per signal
-    "bot_symbols": "XAUUSD.m,BTCUSD.m",
-    "bot_lot_XAUUSD.m": "0.01",
+    "bot_symbols": "BTCUSD.m",
     "bot_lot_BTCUSD.m": "0.01",
+    "bot_risk_usd": "",  # dollars you want to risk per trade, for the suggested lot shown on every confirmed setup ("" = off)
+    "bot_contract_BTCUSD.m": "1",  # BTC in one lot (confirm in MT5: right-click the symbol in Market Watch, Specification)
     "bot_one_campaign": "1",  # 1 = no new signal while a trade on the same symbol and side is still active
 }
 
@@ -2065,6 +2231,8 @@ def bot_cfg() -> dict:
         "tps": tps,
         "symbols": [x for x in c["bot_symbols"].split(",") if x in SYMBOLS],
         "lots": {s: float(c[f"bot_lot_{s}"]) for s in SYMBOLS},
+        "risk_usd": float(c["bot_risk_usd"]) if c["bot_risk_usd"] else None,
+        "contracts": {s: float(c[f"bot_contract_{s}"]) for s in SYMBOLS},
         "max_trades": MAX_TRADES,
         "one_campaign": c["bot_one_campaign"] != "0",
     }
@@ -2293,7 +2461,7 @@ def auto_simulate_signals(limit: int = 12):
 
 def _now_b() -> int:
     """Now on the broker's clock (candle times are broker time)."""
-    return int(time.time()) + int(float(sim_cfg()["broker_offset_h"]) * 3600)
+    return int(time.time()) + boff()
 
 
 def tg_enabled() -> bool:
@@ -2302,17 +2470,13 @@ def tg_enabled() -> bool:
 
 def tg_alert(conn, mapped_id: int, kind: str, text: str, event_b: int) -> None:
     """Send one alert at most once per (setup, kind), in the background. Silent when Telegram is not set up, so adding the
-    token later never replays old events; an event older than 10 minutes is logged, not sent.
+    token later never replays old events. A late event (the server was down or busy) is still sent and says how late it is.
     """
     if not tg_enabled() or not notify.status()["configured"]:
         return
     age = _now_b() - event_b
-    if age > watchmod.WATCH_MAX_AGE_S:
-        blog(
-            f"Telegram: the {kind} alert for setup #{mapped_id} is {age // 60} min old, so it was not sent",
-            "info",
-        )
-        return
+    if age > watchmod.WATCH_LATE_S:
+        text = f"\u23f1 <i>Late message: this happened {age // 60} min ago.</i>\n" + text
     now = int(time.time())
     cur = conn.execute(
         "INSERT OR IGNORE INTO alerts (mapped_id, kind, text, created, ts) VALUES (?,?,?,?,?)",
@@ -2451,6 +2615,14 @@ def confirm_sim(
 _KIND_NAME = {"choch": "a structure shift", "rejection": "a rejection candle", "displacement": "a displacement candle", "engulf": "an engulfing candle"}
 
 
+def size_for(sym: str, px: float, sl: float, orders: int, grade: str | None) -> dict | None:
+    """The suggested lot for a confirmed setup, from the risk in dollars set on the Bot screen (None when none is set)."""
+    risk = get_setting("bot_risk_usd")
+    if not risk:
+        return None
+    return sizing.suggest_lot(float(risk), abs(px - sl), float(get_setting(f"bot_contract_{sym}") or 1), orders, grade)
+
+
 def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res: dict | None) -> dict:
     """The story of one setup for the charts: where it was mapped, what the watch checked on each candle, the confirmation
     candle, and the new entry with its stop and take-profit ladder. Every point carries its broker time (`t`), so any chart
@@ -2470,7 +2642,7 @@ def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res:
         "mapped_t": signal_t - 300, "signal_t": signal_t, "window_end_t": signal_t + W * 300,
         "signal_idx": idx_of.get(signal_t - 300), "first_idx": idx_of.get(signal_t),
         "last_idx": (idx_of[signal_t] + W - 1) if signal_t in idx_of else None,
-        "mapped": {"entry": e["entry"], "sl": e["sl"], "leg": e.get("leg_extreme")},
+        "mapped": {"entry": e["entry"], "leg": e.get("leg_extreme")},  # a mapped point has no stop: the stop comes with the new entry
         "steps": steps, "confirm": None, "end": None, "entry": None, "tps": [], "result": None,
     }  # fmt: skip
     if ev["status"] == "confirmed":
@@ -2492,17 +2664,20 @@ def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res:
             "t": fill_t, "idx": res["fill_idx"], "price": res["entry"], "sl": res.get("sl", e["sl"]),
             "risk": res.get("risk"), "risk_ratio": round((res.get("risk") or 0) / mapped_risk, 2), "pending": False,
         }  # fmt: skip
+        plan["size"] = size_for(sym, res["entry"], res.get("sl", e["sl"]), len(res.get("legs") or ev.get("ladder") or []) or 3, ev.get("grade"))
         plan["tps"] = [
             {"price": l.get("tp"), "r": l.get("r_target"), "runner": bool(l.get("runner"))} for l in res.get("legs") or []
         ]
         if res.get("status") in ("closed", "no_fill"):
             plan["result"] = {"outcome": res.get("outcome"), "r": res.get("total_r", res.get("r"))}
     elif ev["status"] == "confirmed":  # confirmed, but the next candle (the market fill) has not closed yet
-        px, risk = ev["price"], abs(ev["price"] - e["sl"])
+        px, new_sl = ev["price"], ev.get("sl", e["sl"])
+        risk = abs(px - new_sl)
         plan["entry"] = {
-            "t": ev["time"] + 300, "idx": None, "price": px, "sl": e["sl"], "risk": round(risk, 2),
+            "t": ev["time"] + 300, "idx": None, "price": px, "sl": new_sl, "risk": round(risk, 2),
             "risk_ratio": round(risk / (abs(e["entry"] - e["sl"]) or 1.0), 2), "pending": True,
         }  # fmt: skip
+        plan["size"] = size_for(sym, px, new_sl, len(ev.get("ladder") or []) or 3, ev.get("grade"))
         plan["tps"] = [
             {"price": None if not x else round(px + (-1 if sell else 1) * x * risk, 2), "r": x or None, "runner": not x}
             for x in ev.get("ladder") or []
@@ -2542,7 +2717,7 @@ def _plan_for_saved(conn, analysis: dict, out: dict) -> dict | None:
         if not (e.get("t") and tf and out.get("bars")):
             return None
         cfg = sim_cfg()
-        now_b = int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600)
+        now_b = int(time.time()) + boff(cfg)
         cs = confirm_sim(conn, cfg, sym, e["side"], tf, e["t"], e["entry"], e["sl"], e["leg_extreme"], now_b)
         w = out["watch"]
         if cs["ev"]["status"] != w.get("status") or cs["ev"].get("time") != w.get("conf_t"):
@@ -2553,7 +2728,7 @@ def _plan_for_saved(conn, analysis: dict, out: dict) -> dict | None:
 
 
 def _confirmed_result(
-    conn, cfg: dict, sym: str, analysis: dict, imm: dict
+    conn, cfg: dict, sym: str, analysis: dict
 ) -> dict | None:
     """The Simulate result of a saved signal under the confirmation entry, shaped like a normal simulator result so the
     screen, the chart and the saved record work unchanged. None when the signal did not keep what the watch needs.
@@ -2569,7 +2744,7 @@ def _confirmed_result(
         and e.get("leg_extreme") is not None
     ):
         return None
-    now_b = int(time.time()) + int(float(cfg["broker_offset_h"]) * 3600)
+    now_b = int(time.time()) + boff(cfg)
     cs = confirm_sim(
         conn,
         cfg,
@@ -2588,16 +2763,15 @@ def _confirmed_result(
     watch = {
         "version": watchmod.WATCH_VERSION, "status": ev["status"], "kind": ev.get("kind"), "why": ev.get("why"),
         "signal_t": signal_t, "conf_t": ev.get("time"), "conf_price": ev.get("price"), "window_min": W * 5,
-        "checked": ev.get("checked"), "mapped_entry": e["entry"], "stop": e["sl"],
+        "checked": ev.get("checked"), "mapped_entry": e["entry"],
         "wait_min": (ev["time"] - (signal_t - 300)) // 60 if ev.get("time") else None,
     }  # fmt: skip
     mapped_msg = (
-        f"Setup mapped: {e['side']} at {e['entry']:.2f}, stop {e['sl']:.2f}. Not an entry yet: watching the next M5 candles "
-        f"for a structure shift back in the trade direction (up to {W * 5} min)."
+        f"Setup mapped: {e['side']} zone at {e['entry']:.2f}. Not an entry yet and no stop yet: watching the next M5 candles "
+        f"for a structure shift back in the trade direction (up to {W * 5} min). The stop is set from the new entry."
     )
     base = {
         "watch": watch,
-        "immediate": _imm_summary(imm),
         "direction": direction,
         "level": e["entry"],
         "order_level": e["entry"],
@@ -2618,9 +2792,8 @@ def _confirmed_result(
             {"i": n - 1, "t": last["time"] if last else signal_t,
              "msg": f"{ev['status'].upper()}: {ev['why'][0].upper() + ev['why'][1:]} (0R, not counted)"},
         ]  # fmt: skip
-        risk = abs(e["entry"] - e["sl"])
         return {**base, "status": "no_fill", "outcome": "No Fill", "r": 0.0, "total_r": 0.0, "bars": bars, "events": events,
-                "risk": round(risk, 2), "atr": round(cs["atr15"], 2), "sl": e["sl"], "reason": ev["status"],
+                "atr": round(cs["atr15"], 2), "reason": ev["status"],
                 "exit_idx": n - 1, "exit_time": last["time"] if last else signal_t, "bars_held": 0,
                 "plan": _build_plan(conn, sym, e, cs, bars, None)}  # fmt: skip
     res = cs["res"]
@@ -2638,28 +2811,26 @@ def _confirmed_result(
         {"i": -1, "t": ev["time"], "msg": f"CONFIRMED: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f}, {watch['wait_min']} min after the signal. The entry is taken on the next candle."},
     ]  # fmt: skip
     res["events"] = pre + res.get("events", [])
-    return {**res, "watch": watch, "immediate": _imm_summary(imm), "plan": _build_plan(conn, sym, e, cs, res["bars"], res)}
+    return {**res, "watch": watch, "plan": _build_plan(conn, sym, e, cs, res["bars"], res)}
 
 
 def place_confirmed(conn, w, ev: dict) -> None:
     """The setup was confirmed, so this is the entry. When the bot is running it becomes orders now (a market order on the
-    next candle: the same stop, the ladder the watch worked out). A stopped bot only records it."""
+    next candle: the new stop the watch worked out, and its ladder). A stopped bot only records it."""
     label, mid, sell = SYMBOLS[w["symbol"]]["label"], w["mapped_id"], w["side"] == "sell"
     cfg = bot_cfg()
     if not cfg["running"] or w["symbol"] not in cfg["symbols"]:
         blog(f"Setup #{mid} {label} confirmed while the bot is stopped: no order, recorded only", "info")
         return
     age = _now_b() - (ev["time"] + 300)
-    if age > watchmod.WATCH_MAX_AGE_S:
-        blog(f"Setup #{mid} {label} was confirmed {age // 60} min ago: too late for a market entry, no order", "warn")
-        return
-    off = int(float(sim_cfg()["broker_offset_h"]) * 3600)
+    if age > watchmod.WATCH_LATE_S:  # no time limit: the EA still refuses the order if price already ran past the entry
+        blog(f"Setup #{mid} {label} was confirmed {age // 60} min ago: sending the order anyway (the EA checks the price)", "info")
     sid = next(
         (
             r[0]
             for r in conn.execute(
                 "SELECT id, result_json FROM analyses WHERE created_at=? AND signal=?",
-                (w["signal_t"] - off, "Reversal Down" if sell else "Reversal Up"),
+                (clockmod.to_utc(broker_setting(), w["signal_t"]), "Reversal Down" if sell else "Reversal Up"),
             ).fetchall()
             if (json.loads(r[1]).get("symbol") or DEFAULT_SYMBOL) == w["symbol"]
         ),
@@ -2673,7 +2844,8 @@ def place_confirmed(conn, w, ev: dict) -> None:
     last = conn.execute(
         "SELECT close FROM bars WHERE symbol=? AND timeframe='5' ORDER BY time DESC LIMIT 1", (w["symbol"],)
     ).fetchone()
-    e = {"side": w["side"], "entry": ev["price"], "sl": w["sl"], "ladder": ev["ladder"]}
+    new_sl = ev.get("sl", w["sl"])
+    e = {"side": w["side"], "entry": ev["price"], "sl": new_sl, "ladder": ev["ladder"]}
     with BOT_LOCK:
         note = queue_orders(conn, cfg, sid, w["symbol"], e, last[0])
         if note.endswith("skipped"):  # remember we looked, so the same signal is not retried every cycle
@@ -2681,7 +2853,7 @@ def place_confirmed(conn, w, ev: dict) -> None:
             conn.execute(
                 "INSERT INTO bot_orders (signal_id, symbol, side, volume, entry, sl, tp, tp_r, status, created_at, updated_at, note)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (sid, w["symbol"], w["side"], 0, ev["price"], w["sl"], 0, 0, "skipped", now, now, note),
+                (sid, w["symbol"], w["side"], 0, ev["price"], new_sl, 0, 0, "skipped", now, now, note),
             )
             conn.commit()
     blog(f"Signal #{sid} confirmed: {note}", "warn" if note.endswith("skipped") else "order")
@@ -2721,12 +2893,14 @@ def watch_tick() -> None:
             n = ev.get("checked") or 0
             ev_b = after[n - 1]["time"] + 300 if 0 < n <= len(after) else now_b
             if ev["status"] == "confirmed":
+                new_sl = ev.get("sl", w["sl"])
                 conn.execute(
-                    "UPDATE watch SET status='confirmed', conf_kind=?, conf_t=?, conf_price=?, ladder=?, updated_at=? WHERE mapped_id=?",
+                    "UPDATE watch SET status='confirmed', conf_kind=?, conf_t=?, conf_price=?, conf_sl=?, ladder=?, updated_at=? WHERE mapped_id=?",
                     (
                         ev["kind"],
                         ev["time"],
                         ev["price"],
+                        new_sl,
                         json.dumps(ev["ladder"]),
                         now,
                         w["mapped_id"],
@@ -2735,14 +2909,16 @@ def watch_tick() -> None:
                 conn.commit()
                 blog(
                     f"CONFIRMED setup #{w['mapped_id']} {label}: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f} "
-                    f"(stop {w['sl']:.2f}). This is the entry.",
+                    f"(stop {new_sl:.2f}, set from the new entry; the mapped {w['sl']:.2f} is no longer used). This is the entry.",
                     "signal",
                 )
                 tg_alert(
                     conn, w["mapped_id"], "confirmed",
                     watchmod.confirmed_text(
-                        label, sym, w["side"], ev["kind"], ev["price"], w["sl"], ev["ladder"], w["leg"], w["mapped_id"],
+                        label, sym, w["side"], ev["kind"], ev["price"], new_sl, ev["ladder"], w["leg"], w["mapped_id"],
                         ev.get("grade"), ev.get("room"),
+                        size_for(w["symbol"], ev["price"], new_sl, len(ev["ladder"]), ev.get("grade")),
+                        w["sl"],
                     ),
                     ev["time"] + 300,
                 )  # fmt: skip
@@ -2783,9 +2959,10 @@ def watch_tick() -> None:
             if len(prev) < 15 or not rest:
                 continue
             tps = [RUNNER_R if x == 0 else x for x in json.loads(w["ladder"])]
+            conf_sl = w["conf_sl"] if w["conf_sl"] is not None else w["sl"]  # the stop it was confirmed with (older rows: the mapped one)
             res = simulate(
                 prev, rest, "Reversal Down" if w["side"] == "sell" else "Reversal Up", w["conf_price"], 1.0,
-                float(cfgp["sim_rr"]), SYMBOLS[w["symbol"]]["point"], int(float(cfgp["sim_fill_bars"])), w["sl"],
+                float(cfgp["sim_rr"]), SYMBOLS[w["symbol"]]["point"], int(float(cfgp["sim_fill_bars"])), conf_sl,
                 "market", tps, **manage_args(cfgp),
             )  # fmt: skip
             if res["status"] not in ("closed", "no_fill"):
@@ -2802,7 +2979,7 @@ def watch_tick() -> None:
                     watchmod.result_text(
                         SYMBOLS[w["symbol"]]["label"], w["symbol"], w["side"],
                         "win" if r > 0.05 else "loss" if r < -0.05 else "be", r, res.get("entry"), w["mapped_id"],
-                        watchmod.grade_of(w["conf_price"], w["sl"], w["leg"])[0],
+                        watchmod.grade_of(w["conf_price"], conf_sl, w["leg"])[0],
                     ),
                     int(res.get("exit_time") or now_b) + 300,
                 )  # fmt: skip
@@ -2811,14 +2988,13 @@ def watch_tick() -> None:
 
 
 def watch_compare(conn) -> dict:
-    """The same signals, two ways to enter: at once (what the bot does) or after a confirmation candle. A cancelled or
-    expired watch is 0R (no trade); only signals whose immediate outcome AND watch are both finished are paired.
-    """
+    """How the finished confirmation watches did: the trades the strategy took, by form, grade and context. A setup that
+    expired or had no room is 0R (no trade). There is no comparison with entering at the mapped price: the mapped entry has no stop."""
     prev_factory, conn.row_factory = conn.row_factory, sqlite3.Row  # callers differ: read rows by name either way
     try:
         rows = conn.execute(
-            """SELECT w.status, w.conf_kind, w.r AS wr, m.engine_result AS mres, m.engine_r AS mr,
-                      w.conf_price, w.sl, w.leg, m.context_json
+            """SELECT w.status, w.conf_kind, w.r AS wr,
+                      w.conf_price, COALESCE(w.conf_sl, w.sl) AS sl, w.leg, m.context_json
                FROM watch w JOIN mapped m ON m.id = w.mapped_id WHERE w.final=1 AND m.final=1"""
         ).fetchall()
     finally:
@@ -2832,12 +3008,7 @@ def watch_compare(conn) -> dict:
         return {"n": n, "avg_r": round(m, 3), "ci": round(ci, 3) if ci is not None else None,
                 "sum_r": round(sum(rs), 2), "win": round(sum(1 for x in rs if x > 0.05) / n, 3)}  # fmt: skip
 
-    paired = [
-        r
-        for r in rows
-        if r["mres"] in ("win", "loss", "be", "nofill") and r["mr"] is not None
-    ]
-    imm = [float(r["mr"]) for r in paired if r["mres"] != "nofill"]
+    paired = list(rows)
     conf = [float(r["wr"]) for r in paired if r["status"] == "confirmed"]
     can = [r for r in paired if r["status"] == "cancelled"]
     exp = [r for r in paired if r["status"] == "expired"]
@@ -2854,29 +3025,24 @@ def watch_compare(conn) -> dict:
     # the labels recorded for the forward test: the room grade, and the H4 / D1 trend and broker hour of the signal
     cf = [(r, json.loads(r["context_json"] or "null") or {}) for r in paired if r["status"] == "confirmed"]
     by_grade = {g: blk([float(r["wr"]) for r, _ in cf if watchmod.grade_of(r["conf_price"], r["sl"], r["leg"])[0] == g]) for g in ("A", "B")}
-    late = lambda c: c.get("hour_b") is not None and c["hour_b"] >= 21  # noqa: E731
     by_tag = {
         "d1_with": blk([float(r["wr"]) for r, c in cf if c.get("trend_d1") == "with"]),
         "d1_against": blk([float(r["wr"]) for r, c in cf if c.get("trend_d1") == "against"]),
         "h4_with": blk([float(r["wr"]) for r, c in cf if c.get("trend_h4") == "with"]),
         "h4_against": blk([float(r["wr"]) for r, c in cf if c.get("trend_h4") == "against"]),
-        "late": blk([float(r["wr"]) for r, c in cf if late(c)]),
-        "not_late": blk([float(r["wr"]) for r, c in cf if c.get("hour_b") is not None and not late(c)]),
+        "us_open": blk([float(r["wr"]) for r, c in cf if c.get("session") == "us_open"]),
+        "us_late": blk([float(r["wr"]) for r, c in cf if c.get("session") == "us_late"]),
+        "overnight": blk([float(r["wr"]) for r, c in cf if c.get("session") == "overnight"]),
+        "weekday": blk([float(r["wr"]) for r, c in cf if c.get("weekend") is False]),
+        "weekend": blk([float(r["wr"]) for r, c in cf if c.get("weekend") is True]),
     }  # fmt: skip
     return {
         "paired": len(paired),
         "by_grade": by_grade,
         "by_tag": by_tag,
-        "immediate": blk(imm),
         "confirmed": blk(conf),
-        "cancelled": {
-            "n": len(can),
-            "immediate_sum_r": round(sum(float(r["mr"]) for r in can), 2),
-        },
-        "expired": {
-            "n": len(exp),
-            "immediate_sum_r": round(sum(float(r["mr"]) for r in exp), 2),
-        },
+        "cancelled": {"n": len(can)},
+        "expired": {"n": len(exp)},
         "by_kind": by_kind,
     }
 
@@ -2982,10 +3148,10 @@ def watch_backfill(days: int = 400, limit: int = 3000) -> dict:
             now = int(time.time())
             conn.execute(
                 "INSERT OR IGNORE INTO watch (mapped_id, symbol, side, tf, signal_t, entry, sl, leg, atr15, setup, h1, rules_version,"
-                " status, conf_kind, conf_t, conf_price, ladder, why, result, r, final, fill_price, exit_time, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " status, conf_kind, conf_t, conf_price, conf_sl, ladder, why, result, r, final, fill_price, exit_time, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (m["id"], m["symbol"], side, tf, cs["signal_t"], m["entry"], m["sl"], leg, cs["atr15"], m["trigger"], None,
-                 watchmod.WATCH_VERSION, ev["status"], ev.get("kind"), ev.get("time"), ev.get("price"),
+                 watchmod.WATCH_VERSION, ev["status"], ev.get("kind"), ev.get("time"), ev.get("price"), ev.get("sl"),
                  json.dumps(ev.get("ladder")) if ev.get("ladder") else None, ev.get("why"), result, r, 1, fill, exit_t, now, now),
             )  # fmt: skip
             seen.add(key)
@@ -3020,18 +3186,14 @@ def watch_status():
         d = {
             "id": w["mapped_id"], "symbol": w["symbol"], "label": SYMBOLS[w["symbol"]]["label"], "side": w["side"],
             "status": w["status"], "kind": w["conf_kind"], "why": w["why"], "entry": w["entry"], "sl": w["sl"],
-            "conf_price": w["conf_price"], "r": w["r"], "final": bool(w["final"]), "signal_t": w["signal_t"],
-            "grade": watchmod.grade_of(w["conf_price"], w["sl"], w["leg"])[0] if w["conf_price"] else None,
+            "conf_price": w["conf_price"], "conf_sl": w["conf_sl"], "r": w["r"], "final": bool(w["final"]), "signal_t": w["signal_t"],
+            "grade": watchmod.grade_of(w["conf_price"], w["conf_sl"] if w["conf_sl"] is not None else w["sl"], w["leg"])[0] if w["conf_price"] else None,
         }  # fmt: skip
         if w["status"] == "watching":
             left = w["signal_t"] + watchmod.WATCH_RULES["window"] * 300 - now_b
             d["minutes_left"] = max(0, left // 60)
             active.append(d)
         elif len(recent) < 10:
-            m = conn.execute(
-                "SELECT engine_result, engine_r FROM mapped WHERE id=?", (w["mapped_id"],)
-            ).fetchone()
-            d["immediate"] = {"result": m["engine_result"], "r": m["engine_r"]} if m else None
             recent.append(d)
     last = conn.execute(
         "SELECT kind, ok, detail, ts, mapped_id FROM alerts ORDER BY id DESC LIMIT 1"
@@ -3171,7 +3333,7 @@ def export_records():
     import csv
     import io
 
-    off = int(float(sim_cfg()["broker_offset_h"]) * 3600)
+    bs = broker_setting()
     conn = db_connect()
     rows = conn.execute(
         """SELECT a.id, a.created_at, a.signal, a.result_json, t.outcome, t.r, t.closed_at, t.result_json
@@ -3216,7 +3378,7 @@ def export_records():
                 "" if r is None else r,
                 tr.get("entry") or "",
                 tr.get("exit_price") or "",
-                iso(et - off) if et else "",
+                iso(clockmod.to_utc(bs, et)) if et else "",
             ]
         )
     return Response(
@@ -3587,12 +3749,11 @@ def review_stats(days: int = 7):
         )
 
     if confirm["paired"]:
-        c_, i_ = confirm["confirmed"], confirm["immediate"]
+        c_ = confirm["confirmed"]
         points.append(
-            f"Confirmation watch ({confirm['paired']} signals, all time): entering at once scored "
-            f"{i_['sum_r']:+.1f}R over {i_['n']} trades; waiting for a confirmation candle scored {c_['sum_r']:+.1f}R over "
-            f"{c_['n']} trades, and cancelled {confirm['cancelled']['n']} setups that entering at once scored "
-            f"{confirm['cancelled']['immediate_sum_r']:+.1f}R on. The strategy enters after the confirmation; the at-once figure is only for comparison."
+            f"Confirmation watch ({confirm['paired']} setups finished, all time): {c_['n']} confirmed and traded for "
+            f"{c_['sum_r']:+.1f}R; {confirm['expired']['n']} expired and {confirm['cancelled']['n']} had no room left (no trade). "
+            "A setup has no stop while it waits: the stop is set from the new entry."
         )
     recent = sorted(inwin, key=lambda x: -x["t"])[:12]
     return {
@@ -3692,6 +3853,8 @@ def bot_stop():
 
 
 class BotCfg(BaseModel):
+    risk_usd: float | None = None  # dollars risked per trade for the suggested lot; None = leave alone, 0 = off
+    contracts: dict[str, float] | None = None  # units of the asset per 1.00 lot
     live: bool
     tps: list[float] | None = None  # kept for older clients: each signal carries the strategy's own ladder
     symbols: list[str]
@@ -3715,6 +3878,11 @@ def bot_set_config(c: BotCfg):
     for s, lot in c.lots.items():
         if s not in SYMBOLS or not 0.01 <= lot <= 5:
             raise HTTPException(422, "Lot size must be between 0.01 and 5")
+    if c.risk_usd is not None and not (c.risk_usd == 0 or 1 <= c.risk_usd <= 1_000_000):
+        raise HTTPException(422, "Risk per trade must be between $1 and $1,000,000 (0 = off)")
+    for s, k in (c.contracts or {}).items():
+        if s not in SYMBOLS or not 0.0001 <= k <= 100000:
+            raise HTTPException(422, "Contract size must be a positive number of units per lot")
     now = bot_cfg()
     if c.live and not now["live"] and not c.confirm_live:
         raise HTTPException(422, "Turning on live trading needs confirmation")
@@ -3728,6 +3896,10 @@ def bot_set_config(c: BotCfg):
         set_setting("bot_one_campaign", "1" if c.one_campaign else "0")
     for s, lot in c.lots.items():
         set_setting(f"bot_lot_{s}", f"{lot:g}")
+    if c.risk_usd is not None:
+        set_setting("bot_risk_usd", "" if c.risk_usd == 0 else f"{c.risk_usd:g}")
+    for s, k in (c.contracts or {}).items():
+        set_setting(f"bot_contract_{s}", f"{k:g}")
     if c.live != now["live"]:
         blog(
             f"Mode changed to {'LIVE (real orders)' if c.live else 'DRY RUN (nothing sent)'}",

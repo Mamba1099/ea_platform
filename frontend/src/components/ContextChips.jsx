@@ -6,9 +6,9 @@ const TAG = {
   unknown: ["Higher TF unknown", "text-slate-400 border-slate-600"],
   "n/a": ["Top timeframe", "text-slate-400 border-slate-600"],
 };
-const SESSION = { asian: "Asian", london: "London", newyork: "New York", unknown: "Unknown" };
+const SESSION = { us_open: "US open", us_late: "US afternoon", overnight: "Overnight", asian: "Asian", london: "London", newyork: "New York", unknown: "Unknown" };
 
-// M15 / M30 / H1 bias strip (the live read, in the report card)
+// M15 / M30 / H1 / H4 bias strip (the live read, in the report card)
 export function TfStrip({ htf }) {
   if (!htf) return null;
   return (
@@ -32,7 +32,8 @@ export function EntryChips({ ctx }) {
   return (
     <div className="flex flex-wrap gap-1.5 mt-2">
       <span className={`text-[11px] border rounded px-1.5 py-0.5 ${cls}`}>{label}</span>
-      <span className="text-[11px] border border-slate-600 text-slate-300 rounded px-1.5 py-0.5">{SESSION[ctx.session] ?? ctx.session}</span>
+      <span className="text-[11px] border border-slate-600 text-slate-300 rounded px-1.5 py-0.5" title="Bitcoin sessions follow the US stock market (New York time): US open 08-12, US afternoon 12-19, overnight 19-08.">{SESSION[ctx.session] ?? ctx.session}</span>
+      {ctx.weekend && <span className="text-[11px] border border-amber-700 text-amber-300 rounded px-1.5 py-0.5" title="Saturday or Sunday (UTC): the range is about a third smaller and the market is thinner.">Weekend</span>}
       {ctx.zone && (
         <span className={`text-[11px] border rounded px-1.5 py-0.5 ${ctx.zone_ok ? "text-emerald-400 border-emerald-700" : "text-amber-300 border-amber-700"}`} title="Where price is inside the last leg when the entry formed">
           {ctx.zone === "discount" ? "Discount" : "Premium"} {ctx.depth_pct}%{ctx.zone_ok ? "" : ", poor side"}

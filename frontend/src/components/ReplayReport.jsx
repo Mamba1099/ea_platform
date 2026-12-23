@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Loader2 } from "lucide-react";
 import { downloadReplay, getMappedReport } from "../api";
 
-const SESSION = { asian: "Asian", london: "London", newyork: "New York" };
+const SESSION = { us_open: "US open", us_late: "US afternoon", overnight: "Overnight", asian: "Asian", london: "London", newyork: "New York" };
 const r2 = (v) => (v == null ? "-" : `${v > 0 ? "+" : ""}${v}R`);
 
 function Row({ name, b }) {
@@ -41,7 +41,7 @@ export default function ReplayReport({ profile, label }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold">Replay: every {label} entry, played out</h3>
-          <p className="text-[11px] text-slate-500">Maps every entry over the last days on both pairs and plays each one out on real M5 candles with spread, the stop first, and the strategy's own ladder, breakeven and trailing. It is a look back, not a forecast.</p>
+          <p className="text-[11px] text-slate-500">Maps every entry over the last days on Bitcoin and plays each one out on real M5 candles with spread, the stop first, and the strategy's own ladder, breakeven and trailing. It is a look back, not a forecast.</p>
         </div>
         <div className="flex items-center gap-2 flex-none">
           <select value={days} onChange={(e) => { setDays(Number(e.target.value)); setRep(null); }} className="bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-xs text-slate-200">

@@ -69,7 +69,7 @@ export default function MappedRecords({ off = 0, onOpen }) {
 
       <div className="grid grid-cols-2 md:flex md:flex-wrap gap-2">
         <select value={symbol} onChange={(e) => setSymbol(e.target.value)} className={sel}>
-          <option value="">Both pairs</option><option value="XAUUSD.m">Gold</option><option value="BTCUSD.m">Bitcoin</option>
+          <option value="">Bitcoin</option>
         </select>
         <select value={bias} onChange={(e) => setBias(e.target.value)} className={sel}>
           <option value="all">All entries</option><option value="passing">Passed the filters</option><option value="filtered">Filtered out</option>
@@ -120,9 +120,9 @@ export default function MappedRecords({ off = 0, onOpen }) {
                     {sell ? <ArrowDown size={13} /> : <ArrowUp size={13} />}{sell ? "SELL" : "BUY"}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="text-slate-200 truncate">{r.label} {Number(r.entry).toFixed(2)} <span className="text-slate-500">· M{r.tf}{r.trigger && r.trigger !== "rejection" ? ` ${r.trigger}` : ""}</span></p>
+                    <p className="text-slate-200 truncate">{r.label} {r.fill_price != null && r.result !== "nofill" ? <>mapped {Number(r.entry).toFixed(2)} <span className="text-slate-500">→</span> entered {Number(r.fill_price).toFixed(2)}</> : Number(r.entry).toFixed(2)} <span className="text-slate-500">· M{r.tf}{r.trigger && r.trigger !== "rejection" ? ` ${r.trigger}` : ""}</span></p>
                     <p className="text-[11px] text-slate-500 truncate">
-                      {dayTime(r.time, off)}
+                      {r.time_b != null ? dayTime(r.time_b, 0) : dayTime(r.time, off)}
                       {r.blocked ? <span className="text-amber-400"> · filtered out</span> : ""}
                       {r.mfe_r != null ? ` · ran ${r.mfe_r}R, drew ${r.mae_r}R against` : ""}
                       {r.source !== "live" ? ` · ${r.source}` : ""}

@@ -16,7 +16,7 @@ export default function Journey({ res, upto, onJump }) {
 
   const rows = [
     { key: "mapped", idx: p.signal_idx, title: "Mapped", tone: "bg-amber-400",
-      text: `${sell ? "Sell" : "Buy"} at ${num(p.mapped.entry)}, stop ${num(p.mapped.sl)}${p.mapped.leg != null ? `, previous extreme ${num(p.mapped.leg)}` : ""}. Not an entry yet.` },
+      text: `${sell ? "Sell" : "Buy"} zone at ${num(p.mapped.entry)}${p.mapped.leg != null ? `, previous extreme ${num(p.mapped.leg)}` : ""}. Not an entry yet, and no stop yet: the stop is set from the new entry.` },
     { key: "watch", idx: p.first_idx ?? p.signal_idx, title: "Watching", tone: "bg-sky-400",
       text: lastSeen
         ? `${seen.length} of ${p.minutes / 5} candles checked. ${lastSeen.retested ? "Price is back at the entry zone" : "Price has not retested the zone yet"}; a close ${sell ? "below" : "above"} ${num(lastSeen.level)} would confirm (${Math.max(lastSeen.gap, 0).toFixed(2)} ATR away).`
@@ -34,7 +34,7 @@ export default function Journey({ res, upto, onJump }) {
     const past = (t) => leg != null && t.price != null && (sell ? t.price < leg : t.price > leg) ? " (past the previous extreme)" : "";
     const lad = p.tps.map((t) => (t.runner ? "runner" : `${t.r}R ${num(t.price)}${past(t)}`)).join(" · ");
     rows.push({ key: "entry", idx: p.entry.idx, title: "New entry", tone: "bg-blue-400",
-      text: `Market ${sell ? "sell" : "buy"} at ${num(p.entry.price)} on the next candle. Stop ${num(p.entry.sl)} (the mapped stop, ${p.entry.risk_ratio}× the mapped risk). Targets: ${lad}.` });
+      text: `Market ${sell ? "sell" : "buy"} at ${num(p.entry.price)} on the next candle. Stop ${num(p.entry.sl)} (just beyond the pullback extreme). Targets: ${lad}.` });
     if (closed) {
       rows.push({ key: "result", idx: res.exit_idx, title: "Result", tone: win ? "bg-emerald-400" : res.outcome === "Break-even" ? "bg-slate-400" : "bg-rose-400",
         text: `${res.outcome} ${res.total_r != null ? `${res.total_r > 0 ? "+" : ""}${Number(res.total_r).toFixed(1)}R` : ""} for all orders together.` });

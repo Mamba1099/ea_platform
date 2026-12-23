@@ -65,13 +65,27 @@ def _add_mapped_leg(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE mapped ADD COLUMN leg REAL")
 
 
+def _add_watch_conf_sl(conn: sqlite3.Connection):
+    """The stop a confirmed setup is traded with (the new structure stop). `sl` stays the mapped stop, the level that cancels it."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(watch)")}
+    if "conf_sl" not in cols:
+        conn.execute("ALTER TABLE watch ADD COLUMN conf_sl REAL")
+
+
+def _broker_clock_auto(conn: sqlite3.Connection):
+    """The broker clock is now automatic (UTC+2 in winter, UTC+3 in summer). A saved fixed '2' would keep it wrong in summer."""
+    conn.execute("DELETE FROM settings WHERE key='broker_offset_h' AND value IN ('2', '2.0')")
+
+
 MIGRATIONS = [
     _drop_barchart_columns,  # 1
     _add_sl_now,  # 2
     _add_slip_r,  # 3
     _add_mapped,  # 4
     _add_mapped_leg,  # 5
-    # 6: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN something REAL"]
+    _broker_clock_auto,  # 6
+    _add_watch_conf_sl,  # 7
+    # 8: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN something REAL"]
 ]
 
 

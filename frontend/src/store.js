@@ -9,7 +9,7 @@ export const useStore = create(
       setToken: (token) => set({ token }),
       logout: () => set({ token: null }),
 
-      symbol: "XAUUSD.m",
+      symbol: "BTCUSD.m",
       setSymbol: (symbol) => set({ symbol }),
 
       simId: null,

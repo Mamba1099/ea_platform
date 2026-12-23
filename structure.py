@@ -4,7 +4,7 @@ and including j. All breaks are decided on candle CLOSES, never wicks.
 Two tiers of structure are read together:
 
   EXTERNAL (decides the trend). A causal ATR zig-zag: a candidate high (low) becomes an external swing only when a
-      candle CLOSES at least EXT_K x ATR(14) away from it, against it, so it adapts to gold, bitcoin and every timeframe.
+      candle CLOSES at least EXT_K x ATR(14) away from it, against it, so it adapts to Bitcoin and every timeframe.
         * external BOS : a close beyond the latest confirmed external swing in the trend's direction.
         * external MSS : a close beyond the PROTECTED external level (the high that launched the leg that made the last
                          bearish BOS, or the low that launched the last bullish BOS). It flips the trend.
@@ -19,7 +19,8 @@ ENTRY (sell; a buy is the mirror image), evaluated on the close of the candle th
      break since the previous internal high;
   3. it pulled back at least `retrace` of its own LOCAL leg (the previous internal high down to the lowest low before
      the swing). Measuring against the whole external leg would discard almost every pullback inside a long trend;
-  4. H1 EXTERNAL structure agrees with the trade (the entry is kept but flagged "blocked" when it does not);
+  4. the higher timeframe (H4, see strategy.py) EXTERNAL structure agrees with the trade (the entry is kept but
+     flagged "blocked" when it does not);
   5. there is room: the previous external low is at least MIN_ROOM_R R away (flagged "blocked" when it is not).
   Entry = close of the confirming candle. Stop = beyond the swing + `buffer` x ATR, never closer than `floor` x ATR.
   Targets (a ladder of three orders): 1R, the previous external extreme (the lowest low of the external leg), and a
@@ -418,7 +419,7 @@ def _internal(bars: list[dict], n: int = 3, crypto: bool = False) -> dict:
 # ---------------------------------------------------------------- external tier and the entry
 
 
-EXT_K = 3.0  # external swing = a close this many ATR away from the extreme, against it (about one external swing per 5 hours on M15)
+EXT_K = 2.0  # external swing = a close this many ATR away from the extreme, against it (3.0 was too coarse for Bitcoin on M15: the trend did not flip during a 3,000-point fall)
 MIN_ROOM_R = (
     1.0  # the previous external extreme must be at least this many R from the entry
 )
@@ -675,13 +676,127 @@ def _tag_validity(swings: list[dict], events: list[dict]) -> None:
 def htf_trend_series(
     htf_bars: list[dict], crypto: bool = False, k: float = EXT_K
 ) -> dict:
-    """External trend after each higher-timeframe candle, for looking up 'what did H1 say when this candle closed'."""
+    """External trend after each higher-timeframe candle, for looking up 'what did the higher timeframe say when this candle closed'."""
     ext = ext_structure(htf_bars, crypto, k)
     return {
         "trend_at": ext["trend_at"],
         "ends": [b["time"] for b in htf_bars],
         "ext": ext,
     }
+
+
+def event_trend_series(bars: list[dict], events: list[dict], crypto: bool = False) -> tuple[list, list, list, list]:
+    """The INTERNAL tier's trend after each candle, rebuilt from its break events: (trend 'up'/'down'/None, protected
+    price, protected candle index, first trusted candle after the latest data gap). Same rules as `_internal`: a break
+    sets the trend, the protected level is the extreme that launched the move, a data gap resets everything."""
+    nb = len(bars)
+    brk = [False] + [is_gap(bars[k - 1]["time"], bars[k]["time"], crypto) for k in range(1, nb)]
+    tr: list = [None] * nb
+    pp: list = [None] * nb
+    pi_: list = [None] * nb
+    base: list = [0] * nb
+    ev = sorted(events, key=lambda e: e["i"])
+    ei, cur, p, pi, b0 = 0, None, None, None, 0
+    for j in range(nb):
+        if brk[j]:
+            cur = p = pi = None
+            b0 = j
+        while ei < len(ev) and ev[ei]["i"] <= j:
+            e = ev[ei]
+            ei += 1
+            if e["i"] < j:
+                continue
+            cur, pi = e["dir"], e["origin_i"]
+            p = bars[pi]["high"] if cur == "down" else bars[pi]["low"]
+        tr[j], pp[j], pi_[j], base[j] = cur, p, pi, b0
+    return tr, pp, pi_, base
+
+
+def internal_candidates(
+    bars: list[dict],
+    st: dict,
+    rules: dict | None = None,
+    crypto: bool = False,
+    htf: dict | None = None,
+    htf_minutes: int = 240,
+    tf: int = 15,
+    skip: set | frozenset = frozenset(),
+) -> list[dict]:
+    """TRACKED-ONLY setups from the INTERNAL tier, for the trader to judge (the bot never trades them, they are never
+    stored as strategy records). Same shape and the same entry / stop / ladder maths as an engine entry, but the trend and
+    the protected level are the internal tier's own: a valid lower high (higher low) inside an internal downtrend (uptrend),
+    below (above) the internal protected level, with the usual pullback depth and at least MIN_ROOM_R of room to the
+    leg's extreme. `st` is the result of `analyze` (it needs swings_all and events_all). `htf` = strategy.htf_series(...)
+    ("ends", "trend_at" = external trend, "int" = internal trend after each bias-timeframe candle); the candidate only
+    reports whether each agrees. `skip` = {(swing_t, side)} already mapped by the strategy."""
+    R = {**ENTRY_RULES, **(rules or {})}
+    nb, sw = len(bars), st["swings_all"]
+    itr, iP, iPI, ibase = event_trend_series(bars, st["events_all"], crypto)
+    done = [t + htf_minutes * 60 for t in htf["ends"]] if htf else []
+    out: list[dict] = []
+    for si, s in enumerate(sw):
+        j = s["confirmed_i"]
+        if s["label"] not in ("LH", "HL") or not s["valid"] or j >= nb:
+            continue
+        down = s["kind"] == "H"
+        side = "sell" if down else "buy"
+        if (s["t"], side) in skip or j - ibase[j] < WARMUP:
+            continue
+        P, pi = iP[j], iPI[j]
+        if itr[j] != ("down" if down else "up") or P is None:
+            continue
+        if s["i"] <= pi or (s["price"] >= P if down else s["price"] <= P):
+            continue
+        c = bars[j]["close"]
+        if (c >= P) if down else (c <= P):
+            continue
+        seg = range(pi, j + 1)
+        leg_i = min(seg, key=lambda x: bars[x]["low"]) if down else max(seg, key=lambda x: bars[x]["high"])
+        leg = bars[leg_i]["low"] if down else bars[leg_i]["high"]
+        if ((P - leg) if down else (leg - P)) <= 0:
+            continue
+        prev = next((x for x in reversed(sw[:si]) if x["kind"] == s["kind"]), None)
+        if prev is None or prev["i"] < ibase[j]:
+            continue
+        lseg = range(prev["i"], s["i"] + 1)
+        lext = min(bars[x]["low"] for x in lseg) if down else max(bars[x]["high"] for x in lseg)
+        lspan = (prev["price"] - lext) if down else (lext - prev["price"])
+        if lspan <= 0:
+            continue
+        depth = ((s["price"] - lext) / lspan) if down else ((lext - s["price"]) / lspan)
+        if depth < R["retrace"]:
+            continue
+        atr = _atr(bars, j)
+        entry = c
+        sl = s["price"] + R["buffer"] * atr if down else s["price"] - R["buffer"] * atr
+        if R.get("floor"):
+            d = max(abs(sl - entry), R["floor"] * atr)
+            sl = entry + d if down else entry - d
+        risk = abs(sl - entry)
+        if risk <= 0:
+            continue
+        r1 = abs(entry - leg) / risk
+        if r1 < MIN_ROOM_R:
+            continue
+        h4 = None
+        if htf:
+            kk = bisect_right(done, bars[j]["time"] + tf * 60) - 1
+            want = "down" if down else "up"
+            xe = htf["trend_at"][kk] if kk >= 30 else None
+            xi = htf["int"][kk] if kk >= 30 else None
+            h4 = {"ext": xe == want, "int": xi == want}
+        out.append(
+            {
+                "i": j, "t": bars[j]["time"], "dir": "Reversal Down" if down else "Reversal Up", "side": side,
+                "type": "internal", "entry": entry, "sl": sl, "tp": entry - r1 * risk if down else entry + r1 * risk,
+                "risk": risk, "rr": round(r1, 2), "trigger": "int", "tracked": True, "fvg": None, "leg_extreme": leg,
+                "protected": P, "depth": round(depth, 2), "result": "open", "exit_i": None, "r": None,
+                "swing": s["price"], "swing_t": s["t"], "valid_by": s["valid_by"],
+                "ladder": [1.0, round(max(min(r1, 10.0), 1.2), 2), 0.0], "target": leg, "target_r": round(r1, 2),
+                "blocked": False, "blocked_why": None, "h4": h4,
+            }
+        )  # fmt: skip
+    return out
 
 
 def analyze(
@@ -693,6 +808,7 @@ def analyze(
     tf: int = 15,
     htf_minutes: int = 60,
     k: float = EXT_K,
+    htf_pre: dict | None = None,
 ) -> dict:
     """Classic engine for the internal tier, the external tier on top, and the V2 entries. Same result shape as
     structure.analyze, so the rest of the system (report, chart, simulator, records) works unchanged.
@@ -705,7 +821,7 @@ def analyze(
     _tier_internal_events(st["events_all"], bars, ext)
     _tier_internal_events(st["events"], bars, ext)
     _tag_validity(st["swings_all"], st["events_all"])
-    htf = htf_trend_series(htf_bars, crypto, k) if htf_bars else None
+    htf = htf_pre or (htf_trend_series(htf_bars, crypto, k) if htf_bars else None)  # htf_pre: a series built once and cached
     htf_done = (
         [t + htf_minutes * 60 for t in htf["ends"]] if htf else []
     )  # when each higher-timeframe candle completed
@@ -799,7 +915,7 @@ def analyze(
                     "unknown": "not enough data",
                 }[ht]
                 why.append(
-                    f"H1 external structure is {label}, the entry is a {'sell' if down else 'buy'}"
+                    f"{TFNAME.get(htf_minutes, f'{htf_minutes}m')} external structure is {label}, the entry is a {'sell' if down else 'buy'}"
                 )
         entries.append(
             {
@@ -934,7 +1050,7 @@ EXT_NOTE = (
     "when an external break happened since the previous one; a break of a small internal swing alone is not enough."
 )
 
-TFNAME = {5: "M5", 15: "M15", 30: "M30", 60: "H1"}
+TFNAME = {5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4"}
 
 
 def _hm(t: int) -> str:

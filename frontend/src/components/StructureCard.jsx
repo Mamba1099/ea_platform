@@ -4,7 +4,7 @@ const PHASE = {
   shift_confirmed: "Shift confirmed",
   none: "No structure yet",
 };
-const TF = { 5: "M5", 15: "M15", 30: "M30", 60: "H1" };
+const TF = { 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4" };
 
 export default function StructureCard({ st }) {
   if (!st) return null;

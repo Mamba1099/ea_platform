@@ -43,7 +43,7 @@ export default function Mt5Panel({ link, symbols = [] }) {
         </div>
       ) : (
         <ol className="text-xs text-slate-400 space-y-1.5 list-decimal pl-4">
-          <li>Open MT5 and attach <b className="text-slate-200">GoldSync</b> v1.04 to the XAUUSD.m and BTCUSD.m charts.</li>
+          <li>Open MT5 and attach <b className="text-slate-200">GoldSync</b> v1.04 to the BTCUSD.m chart.</li>
           <li>Allow WebRequest for <code className="text-slate-300">http://127.0.0.1:8000</code> (Tools, Options, Expert Advisors).</li>
           <li>Press F7 in MetaEditor to compile the new EA, then re-attach it.</li>
           <li>The account appears here within 10 seconds of the EA starting.</li>

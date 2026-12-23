@@ -43,7 +43,7 @@ export default function MaintenanceCard() {
   const clearDevice = () => {
     const t = useStore.getState().token;
     sessionStorage.clear();
-    useStore.setState({ symbol: "XAUUSD.m", simId: null, token: t });
+    useStore.setState({ symbol: "BTCUSD.m", simId: null, token: t });
     setMsg("This device's saved view was reset. You are still signed in.");
   };
 

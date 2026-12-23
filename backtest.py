@@ -6,7 +6,7 @@
 
 Every number is split into an earlier part (first 60% of trades by time) and a later part (last 40%), so a rule that
 only looks good on part of the history shows up. With few trades the confidence band is wide: read the "+-" column
-before believing any difference. Entries the H1 external structure disagreed with are reported separately.
+before believing any difference. Entries the H4 external structure disagreed with are reported separately.
 """
 
 import argparse
@@ -15,12 +15,13 @@ import sqlite3
 from bisect import bisect_left
 from datetime import datetime, timezone
 
+import strategy
 from sim import simulate
 from structure import ENTRY_RULES, aggregate, analyze
 
 POINT = 0.01
 RUNNER = 50.0  # the simulator's "no target" level
-SYMBOLS = {"XAUUSD.m": False, "BTCUSD.m": True}  # symbol -> is crypto (24/7)
+SYMBOLS = {"BTCUSD.m": True}  # symbol -> is crypto (24/7)
 DB = "market_data.db"
 FLOOR = 0.75  # the app's default minimum stop distance in ATR
 
@@ -53,7 +54,8 @@ def run(
     times = [b["time"] for b in m5]
     bars = aggregate(m5, tf)
     rules = {**ENTRY_RULES, "floor": FLOOR}
-    st = analyze(bars, n, rules, crypto, htf_bars=aggregate(m5, 60), tf=tf)
+    h4 = strategy.htf_series(strategy.htf_candles(m5, "auto"), crypto)  # the strategy's bias timeframe (H4, UTC-aligned)
+    st = analyze(bars, n, rules, crypto, tf=tf, htf_minutes=strategy.HTF_MINUTES, htf_pre=h4)
     passing, filtered = [], []
     skipped = {"no_fill": 0, "open": 0, "gap": 0}
     for e in st["entries"]:
@@ -168,12 +170,12 @@ def main():
         if not data[s]:
             continue
         p, f, sk = run(s, data[s], a.tf, a.swing, mode, manage)
-        print(fmt(f"{s} (H1 agrees, room ok)", p, sk))
+        print(fmt(f"{s} (H4 agrees, room ok)", p, sk))
         print(fmt(f"{s} (filtered out)", f))
         allp += p
         allf += f
     print()
-    print(fmt("BOTH pairs (H1 agrees, room ok)", allp))
+    print(fmt("BOTH pairs (H4 agrees, room ok)", allp))
     print(fmt("BOTH pairs (filtered out)", allf))
     print(
         "\nAvg R is the average per order of the ladder. These are the same candles the rules were built on, so this shows how"

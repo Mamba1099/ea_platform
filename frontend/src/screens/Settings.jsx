@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Key, Database, SlidersHorizontal, LogOut, Plug, Bot, History, Eraser } from "lucide-react";
-import { getBot, getSimCfg, getSymbols, saveSimCfg } from "../api";
+import { getBot, getSimCfg, getStatus, getSymbols, saveSimCfg } from "../api";
 import { useLive } from "../useLive";
 import Mt5Panel from "../components/bot/Mt5Panel";
 import BotConfig from "../components/bot/BotConfig";
@@ -23,10 +23,12 @@ export default function SettingsScreen() {
   const [msg, setMsg] = useState("");
   const [link, setLink] = useState(null);
   const [symbols, setSymbols] = useState([]);
+  const [clock, setClock] = useState(null);
 
   useEffect(() => {
     getSimCfg().then(setSim).catch(() => {});
     getSymbols().then(setSymbols).catch(() => {});
+    getStatus().then((s) => setClock(s.clock ?? null)).catch(() => {});
   }, []);
   const loadLink = () => getBot().then((b) => setLink(b.link)).catch(() => {});
   useEffect(() => { loadLink(); }, []);
@@ -34,7 +36,7 @@ export default function SettingsScreen() {
 
   const saveSim = async () => {
     try {
-      await saveSimCfg({ broker_offset_h: Number(sim.broker_offset_h) });
+      await saveSimCfg({ broker_offset_h: sim.broker_offset_h === "auto" ? "auto" : String(Number(sim.broker_offset_h)) });
       setMsg("Saved.");
     } catch (e) { setMsg(e.message); }
   };
@@ -73,24 +75,42 @@ export default function SettingsScreen() {
                 evidence stays comparable. Version <span className="text-slate-300">{sim.strategy_version}</span>.
               </p>
               <ol className="space-y-2 text-xs text-slate-300 list-decimal pl-4 leading-relaxed">
-                <li><b>Setup.</b> On M15, a confirmed lower high (or higher low) inside the external trend, validated by an external break of structure,
-                  with the H1 trend in agreement and at least 1R of room to the previous extreme. The stop sits beyond that swing.</li>
+                <li><b>Setup.</b> On M15, a confirmed lower high (or higher low) inside the external trend (swings of at least 2 ATR), validated by an external break of structure,
+                  with the H4 external trend in agreement and at least 1R of room to the previous extreme. The mapped stop sits beyond that swing, but it is only a reference: nothing happens when price goes through it.</li>
                 <li><b>Confirmation.</b> A setup is not an entry. For up to {sim.watch?.window * 5} minutes the M5 candles are watched for a structure shift:
-                  price returns to the zone, then a candle closes back through the move that made the retest. If price reaches the stop first, or nothing forms,
-                  there is no trade.</li>
-                <li><b>Entry.</b> A market order on the next candle with three orders: 1R, the previous extreme, and a runner. The stop moves to breakeven
+                  price returns to the zone, then a candle closes back through the move that made the retest. If nothing forms in that time, there is no trade. There is no stop while it waits.</li>
+                <li><b>Entry.</b> The setup is remapped at the confirmation: a market order on the next candle, with the stop set from that new entry, just beyond the pullback extreme made since the signal,
+                  and three orders measured on that new risk: 1R, the previous extreme, and a runner. The stop moves to breakeven
                   at {sim.manage_be_r}R, then trails {sim.manage_trail_r}R behind the best price from {sim.manage_trail_start_r}R.</li>
                 <li><b>Grade.</b> Every confirmed setup is traded, and labelled by the room left at the real entry: grade A has 1.2R or more to the previous
                   extreme (suggested size: full), grade B has less (about half). It is a label, not a filter. The H4 and D1 trend and the broker hour are
-                  recorded with each signal too, so the forward test can be split later.</li>
+                  recorded with each signal too, with the session (US open, US afternoon or overnight, in New York time, because Bitcoin follows the US stock market)
+                  and a weekend flag, so the forward test can be split later. H4 and D1 candles run on UTC, like most Bitcoin charts.</li>
               </ol>
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 To change any of this, the code is changed and the version number goes up, so every record says which rules produced it.
               </p>
-              <label className="block text-xs text-slate-400">Broker clock offset from UTC (hours)
-                <input type="number" step="1" value={sim.broker_offset_h} onChange={(e) => setSim({ ...sim, broker_offset_h: e.target.value })} className={`${input} mt-1`} />
+              <label className="block text-xs text-slate-400">Broker clock (the time MT5 stamps on every candle)
+                <select value={sim.broker_offset_h === "auto" ? "auto" : "fixed"}
+                  onChange={(e) => setSim({ ...sim, broker_offset_h: e.target.value === "auto" ? "auto" : String(sim.broker_offset_now_h ?? 2) })} className={`${input} mt-1`}>
+                  <option value="auto">Automatic (recommended)</option>
+                  <option value="fixed">A fixed number of hours</option>
+                </select>
               </label>
-              <p className="text-[11px] text-slate-500">JustMarkets uses UTC+2 in winter and UTC+3 in summer. A wrong value shifts every candle window.</p>
+              {sim.broker_offset_h !== "auto" && (
+                <label className="block text-xs text-slate-400">Hours ahead of UTC
+                  <input type="number" step="1" value={sim.broker_offset_h} onChange={(e) => setSim({ ...sim, broker_offset_h: e.target.value })} className={`${input} mt-1`} />
+                </label>
+              )}
+              <p className="text-[11px] text-slate-500">
+                JustMarkets runs UTC+2 in winter and UTC+3 in summer (it changes on the last Sunday of March and of October). Automatic follows that by itself, so
+                nothing needs changing twice a year. Right now the clock is UTC+{sim.broker_offset_now_h ?? "?"}. A fixed value would be an hour wrong for seven months.
+              </p>
+              {clock && clock.feed_offset_h != null && (
+                <p className={`text-[11px] ${clock.ok ? "text-emerald-400" : "text-rose-300"}`}>
+                  {clock.ok ? "The live candle feed agrees with this clock." : `The live candle feed says the broker clock is UTC${clock.feed_offset_h >= 0 ? "+" : ""}${clock.feed_offset_h}, not UTC+${clock.offset_h}. Set it here.`}
+                </p>
+              )}
               <button onClick={saveSim} className="w-full bg-slate-700 text-white py-2 rounded-lg text-sm">Save</button>
               {msg && <p className="text-xs text-slate-400">{msg}</p>}
             </div>

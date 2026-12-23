@@ -42,7 +42,7 @@ export function story(res) {
   if (!res) return "";
   const sell = res.direction === "Reversal Down";
   const side = sell ? "Sell" : "Buy";
-  if (res.status === "no_fill" && res.watch) return `The setup was ${res.watch.status}: ${res.watch.why} Entering at once would have given ${res.immediate?.outcome === "No Fill" || res.immediate?.r == null ? "no trade" : `${res.immediate.r > 0 ? "+" : ""}${res.immediate.r}R`}.`;
+  if (res.status === "no_fill" && res.watch) return `The setup was ${res.watch.status}: ${res.watch.why} There was no entry, so there was no stop and no trade.`;
   if (res.status === "no_fill") return `Price never came back to ${res.level} within the order window, so no trade was taken.`;
   if (res.status === "pending") return `The ${side.toLowerCase()} limit at ${res.level} is still waiting and the data has run out.`;
   if (res.fill_idx == null) return "";

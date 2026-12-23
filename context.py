@@ -1,7 +1,9 @@
 """Market context: the things a trader checks before deciding whether a setup is worth taking. Pure Python, no I/O.
 
-  * liquidity : where stops are likely to sit: the previous day's and week's high and low, the current and previous
-                session's high and low, and equal highs / lows (two swings at almost the same price).
+  * liquidity : where stops are likely to sit: the previous day's and week's high and low (the day and the week start at
+                00:00 UTC, like the daily candle most Bitcoin charts use), the current and previous session's high and low
+                (Bitcoin's sessions follow the US stock market, see clock.py), and equal highs / lows (two swings at almost the
+                same price).
   * zone      : whether price is in the cheap (discount) or expensive (premium) half of the current leg.
   * regime    : trending or choppy (how straight price has travelled) and whether volatility is expanding or quiet.
   * room      : how far the nearest liquidity level in the trade direction is, in R.
@@ -14,7 +16,17 @@ from __future__ import annotations
 
 from bisect import bisect_right
 
-SESSION_NAME = {"asian": "Asian", "london": "London", "newyork": "New York"}
+from clock import day_utc, week_utc
+
+# Bitcoin's sessions (New York time, clock.py). The last three are the forex names that records made before 22 Dec 2026 may still carry.
+SESSION_NAME = {
+    "us_open": "US open",
+    "us_late": "US afternoon",
+    "overnight": "Overnight (Asia and Europe)",
+    "asian": "Asian",
+    "london": "London",
+    "newyork": "New York",
+}
 ER_TREND, ER_CHOP = (
     0.35,
     0.20,
@@ -25,33 +37,25 @@ VOL_HIGH, VOL_LOW = (
 )  # ATR(14) against its long average: expanding / quiet (descriptive, untested)
 
 
-def _day(t: int) -> int:
-    return t // 86400
-
-
-def _week(t: int) -> int:
-    return (
-        t // 86400 + 3
-    ) // 7  # weeks start on Monday (1970-01-01 was a Thursday); broker clock
-
-
 def _lvl(name: str, short: str, price: float, kind: str) -> dict:
     return {"name": name, "short": short, "price": round(price, 4), "kind": kind}
 
 
 def liquidity_levels(
-    m5: list[dict], times: list[int], cut_t: int, off: int, session_of
+    m5: list[dict], times: list[int], cut_t: int, to_utc, session_utc
 ) -> list[dict]:
-    """Levels known at `cut_t` (broker clock). `off` is the broker's offset from UTC in seconds."""
+    """Levels known at `cut_t` (broker clock). `to_utc` turns a broker-clock candle time into a UTC epoch (the day and the week
+    start at 00:00 UTC); `session_utc` names the session of a UTC epoch."""
     k = bisect_right(times, cut_t)
     w = m5[max(0, k - 5000) : k]
     if len(w) < 60:
         return []
-    d, wk = _day(w[-1]["time"]), _week(w[-1]["time"])
+    utc = [to_utc(b["time"]) for b in w]
+    d, wk = day_utc(utc[-1]), week_utc(utc[-1])
     days: dict[int, list] = {}
     weeks: dict[int, list] = {}
-    for b in w:
-        for store, key in ((days, _day(b["time"])), (weeks, _week(b["time"]))):
+    for b, u in zip(w, utc):
+        for store, key in ((days, day_utc(u)), (weeks, week_utc(u))):
             r = store.get(key)
             if r is None:
                 store[key] = [b["high"], b["low"], 1]
@@ -82,8 +86,8 @@ def liquidity_levels(
         ]
     # sessions: runs of consecutive candles in the same session
     runs: list[list] = []
-    for b in w[-1800:]:
-        name = session_of(((b["time"] - off) // 3600) % 24)
+    for b, u in zip(w[-1800:], utc[-1800:]):
+        name = session_utc(u)
         if runs and runs[-1][0] == name and b["time"] - runs[-1][3] <= 7200:
             r = runs[-1]
             r[1], r[2], r[3], r[4] = (

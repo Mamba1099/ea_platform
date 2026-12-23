@@ -53,11 +53,12 @@ const RIGHT_GAP = 4; // empty candle slots kept to the right of the latest candl
  *  trade      { direction, level, entry, sl, tp, fillIdx, exitIdx, exitPrice, r, status }
  *  plan       (Simulate) the story of one setup: mapped, the watch window, the break level, the confirmation, the new entry
  *  plans      (Analysis) the same story for every recent setup, live; each point is placed by its broker time
+ *  candidates (Analysis) tracked-only setups from the internal structure: hollow dashed arrows, never traded
  *  focus      { idx, key }: jump to the candle holding `idx` (a new key re-centres the view)
  *  followKey  changing it snaps back to the latest candle and keeps following new ones
  *  trackHead  (replay) when the newest candle moves past the right edge, scroll along with it
  */
-export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, focus, followKey, trackHead, levels, showExt = true, plan, plans }) {
+export default function CandleChart({ bars, upto, tf = 5, trade, structure, entries, candidates, focus, followKey, trackHead, levels, showExt = true, plan, plans }) {
   const box = useRef();
   const [size, setSize] = useState({ w: 800, h: 420 });
   const [hover, setHover] = useState(null); // { x, y }
@@ -246,7 +247,7 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
   [trade?.level, filled ? trade.entry : null, filled ? trade.sl : null, filled ? trade.tp : null,
     ...shown.filter((p) => !p.live || p.active).flatMap((p) => {
       const v = vis(p), st = v.steps[v.steps.length - 1];
-      return [p.mapped.entry, p.mapped.sl, st ? st.level : null, v.entry?.price, v.entry?.sl, ...(v.entry ? p.tps.map((q) => q.price) : [])];
+      return [p.mapped.entry, st ? st.level : null, v.entry?.price, v.entry?.sl, ...(v.entry ? p.tps.map((q) => q.price) : [])];
     })].forEach((v) => {
     if (v != null && v > lo0 - rng * 0.35 && v < hi0 + rng * 0.35) { lo0 = Math.min(lo0, v); hi0 = Math.max(hi0, v); }
   });
@@ -357,7 +358,6 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
                 <line x1={xs} x2={xs} y1={padT} y2={padT + plotH} stroke="#fbbf24" strokeWidth={1} strokeDasharray="2 4" />
                 <g opacity={v.entry || (!p.live && p.entry && upto >= p.entry.idx) ? 0.55 : 1}>
                   {ln(`me${n}`, p.mapped.entry, "#fbbf24", `Mapped entry ${p.mapped.entry}`, xs, xm, "2 4")}
-                  {ln(`ms${n}`, p.mapped.sl, "#f43f5e", `Mapped stop ${p.mapped.sl}`, xs, xm, "2 4")}
                 </g>
                 {d && <path d={d} fill="none" stroke="#38bdf8" strokeWidth={1.6} />}
                 {live && <line x1={xOfT(lastS.t + 300) ?? xs} x2={Math.max(xw, xOfT(lastS.t + 300) ?? 0)} y1={y(lastS.level)} y2={y(lastS.level)} stroke="#38bdf8" strokeWidth={1.4} strokeDasharray="3 3" />}
@@ -371,7 +371,7 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
                   return (
                     <g>
                       {ln(`en${n}`, v.entry.price, "#e2e8f0", `${sell ? "SELL" : "BUY"} ${v.entry.pending ? "at market, about " : ""}${v.entry.price}`, x1, plotW, "6 4", 1.6)}
-                      {ln(`sl${n}`, v.entry.sl, "#f43f5e", `SL ${v.entry.sl} (same stop)`, x1, plotW, "none", 1.6)}
+                      {ln(`sl${n}`, v.entry.sl, "#f43f5e", `SL ${v.entry.sl} (new stop)`, x1, plotW, "none", 1.6)}
                       {p.tps.filter((q) => q.price != null).map((q, i) => ln(`tp${n}${i}`, q.price, "#10b981", `TP${i + 1} ${q.r}R ${q.price}`, x1, plotW, "none", 1.4))}
                     </g>
                   );
@@ -385,7 +385,7 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
           {filled && fillK >= 0 && <>
             {hline(trade.entry, "#94a3b8", `${plan ? "New entry" : "Entry"} ${trade.entry}`, x(fillK), "6 4")}
             {trade.sl0 != null && Math.abs(trade.sl0 - trade.sl) > 1e-6 && hline(trade.sl0, "#f43f5e", `SL ${trade.sl0} (start)`, x(fillK), "3 5")}
-            {hline(trade.sl, "#f43f5e", `SL ${trade.sl}${plan?.entry && Math.abs(trade.sl - plan.entry.sl) < 1e-6 ? " (same stop)" : ""}`, x(fillK), "none")}
+            {hline(trade.sl, "#f43f5e", `SL ${trade.sl}${plan?.entry && Math.abs(trade.sl - plan.entry.sl) < 1e-6 ? " (new stop)" : ""}`, x(fillK), "none")}
             {trade.tp != null && hline(trade.tp, "#10b981", `TP ${trade.tp}`, x(fillK), "none")}
             {(trade.tps ?? []).filter((t) => t.price != null && t.price !== trade.tp && t.price > lo && t.price < hi).map((t) => hline(t.price, "#10b981", `TP ${t.r}R ${t.price}`, x(fillK), "none"))}
           </>}
@@ -475,16 +475,67 @@ export default function CandleChart({ bars, upto, tf = 5, trade, structure, entr
             return out;
           })}
 
+          {/* confirmed trades played out from the REMAPPED entry: red = risk down to the stop, green = reward up to the last fixed target */}
+          {(entries ?? []).map((e) => {
+            const rm = e.remap;
+            if (!rm || (plans ?? []).some((p) => p.mapped_t === e.t)) return null; // a live setup draws its own story
+            const xa = xOfT(rm.fill_time ?? rm.time);
+            const xb = e.exit_time ? xOfT(e.exit_time) : x(len - 1) + step / 2;
+            if (xa == null || xb == null || xb < 0 || xa > plotW) return null;
+            const far = [...(rm.legs ?? [])].filter((l) => !l.runner && l.price != null).pop();
+            const yE = y(rm.fill_price), yS = y(rm.sl), yT = far ? y(far.price) : null;
+            const w = Math.max(6, xb - xa);
+            const rc = e.result === "win" ? "#34d399" : e.result === "loss" ? "#fb7185" : "#cbd5e1";
+            return (
+              <g key={`rm${e.t}`}>
+                <rect x={xa} y={Math.min(yE, yS)} width={w} height={Math.abs(yS - yE)} fill="#fb7185" opacity={0.13} />
+                {yT != null && <rect x={xa} y={Math.min(yE, yT)} width={w} height={Math.abs(yT - yE)} fill="#34d399" opacity={0.1} />}
+                <line x1={xa} x2={xa + w} y1={yE} y2={yE} stroke="#e2e8f0" strokeWidth={1} opacity={0.7} />
+                {e.exit_time && e.r != null && <text x={xa + w + 4} y={yE + 3} fill={rc} fontSize={9} fontWeight={700}>{e.r > 0 ? "+" : ""}{e.r}R</text>}
+              </g>
+            );
+          })}
+
           {/* mapped strategy entries (analysis view) */}
           {(entries ?? []).map((e) => {
             const k = idxOfCandle(e.i);
             if (k < 0 || k < i0 || k > i1) return null;
             const sell = e.side === "sell", c = all[k], col = sell ? "#fb7185" : "#34d399";
             const px = x(k), py = sell ? y(c.h) - 22 : y(c.l) + 22;
+            // the confirmation process: a setup is mapped first, and only counts once the M5 candles confirm it
+            const dead = e.watch === "cancelled" || e.watch === "expired";
+            const state = e.watch === "confirmed" ? "confirmed" : dead ? "no trade" : e.watch === "watching" ? "watching" : "";
+            const hasPlan = (plans ?? []).some((p) => p.mapped_t === e.t); // a live setup already draws its own story
+            // the entry dot sits on the REAL entry (the fill on the candle after the confirmation), the same point the box and the card use
+            const ePx = e.remap ? e.remap.fill_price : e.confirm_price;
+            const cx = e.watch === "confirmed" && !hasPlan && ePx != null ? xOfT(e.remap ? (e.remap.fill_time ?? e.remap.time) : e.confirm_t) : null;
             return (
-              <g key={`m${e.t}`}>
+              <g key={`m${e.t}`} opacity={dead ? 0.45 : 1}>
                 <path d={sell ? `M${px - 6},${py - 6} L${px + 6},${py - 6} L${px},${py + 6} Z` : `M${px - 6},${py + 6} L${px + 6},${py + 6} L${px},${py - 6} Z`} fill={col} />
                 <text x={px} y={sell ? py - 10 : py + 19} fill={col} fontSize={9} fontWeight={700} textAnchor="middle">{sell ? "SELL" : "BUY"}</text>
+                {state && <text x={px} y={sell ? py - 20 : py + 29} fill="#94a3b8" fontSize={8} textAnchor="middle">{state}</text>}
+                {cx != null && cx > 0 && cx < plotW && (
+                  <g>
+                    <circle cx={cx} cy={y(ePx)} r={4} fill={col} stroke="#0f172a" strokeWidth={1.5} />
+                    <text x={cx + 7} y={y(ePx) + 3} fill={col} fontSize={8} fontWeight={700}>entry {ePx.toFixed(0)}</text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+
+          {/* tracked-only internal candidates: hollow dashed arrows, so they are never confused with the strategy's own entries */}
+          {(candidates ?? []).map((e) => {
+            const k = idxOfCandle(e.i);
+            if (k < 0 || k < i0 || k > i1) return null;
+            const sell = e.side === "sell", c = all[k], col = sell ? "#fb7185" : "#34d399";
+            const px = x(k), py = sell ? y(c.h) - 44 : y(c.l) + 44;
+            const st = e.watch === "confirmed" ? "confirmed" : e.watch === "cancelled" || e.watch === "expired" ? "no trade" : e.watch === "watching" ? "watching" : "";
+            return (
+              <g key={`c${e.t}${e.side}`} opacity={e.watch === "cancelled" || e.watch === "expired" ? 0.55 : 1}>
+                <path d={sell ? `M${px - 6},${py - 6} L${px + 6},${py - 6} L${px},${py + 6} Z` : `M${px - 6},${py + 6} L${px + 6},${py + 6} L${px},${py - 6} Z`} fill="none" stroke={col} strokeWidth={1.5} strokeDasharray="3 2" />
+                <text x={px} y={sell ? py - 10 : py + 19} fill={col} fontSize={9} fontWeight={700} textAnchor="middle">INT {sell ? "SELL" : "BUY"}</text>
+                {st && <text x={px} y={sell ? py - 20 : py + 29} fill="#94a3b8" fontSize={8} textAnchor="middle">{st}</text>}
               </g>
             );
           })}

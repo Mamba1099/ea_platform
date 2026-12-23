@@ -21,7 +21,7 @@ export default function HistoryList() {
   return (
     <div className="space-y-1.5">
       {shown.map((a) => {
-        const sell = a.signal === "Reversal Down", sym = (a.result.symbol || "XAUUSD.m").replace("USD.m", "");
+        const sell = a.signal === "Reversal Down", sym = (a.result.symbol || "BTCUSD.m").replace("USD.m", "");
         return (
           <button key={a.id} onClick={() => open(a)} className="w-full flex items-center gap-2 text-left text-xs bg-slate-900 hover:bg-slate-950 border border-slate-700 rounded-lg px-3 py-2">
             <span className="text-slate-500 w-20 flex-none">{new Date(a.created_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })} {new Date(a.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</span>

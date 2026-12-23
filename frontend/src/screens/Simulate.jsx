@@ -45,7 +45,7 @@ export default function SimulateScreen() {
   const [off, setOff] = useState(0);
 
   const loadList = () => getAnalyses().then((a) => setList(a.filter((x) => x.signal))).catch((e) => setErr(e.message));
-  useEffect(() => { loadList(); getSimCfg().then((c) => setOff(Number(c.broker_offset_h) || 0)).catch(() => {}); }, []);
+  useEffect(() => { loadList(); getSimCfg().then((c) => setOff(Number(c.broker_offset_now_h ?? c.broker_offset_h) || 0)).catch(() => {}); }, []);
   useLive(loadList, 15000); // new signals and closed trades show up without leaving the page
 
   useEffect(() => {
@@ -249,7 +249,6 @@ export default function SimulateScreen() {
                 <span>mapped {res.watch.mapped_entry?.toFixed(2)}</span>
                 {res.watch.kind && <span>{{ choch: "structure shift", rejection: "rejection candle", displacement: "displacement candle", engulf: "engulfing candle" }[res.watch.kind] ?? res.watch.kind} at {res.watch.conf_price?.toFixed(2)}, {res.watch.wait_min} min after the signal</span>}
                 {!res.watch.kind && <span className="capitalize">{res.watch.status}</span>}
-                {res.immediate && <span className="text-slate-500">at once it would have been {res.immediate.outcome === "No Fill" || res.immediate.r == null ? "no trade" : `${res.immediate.r > 0 ? "+" : ""}${res.immediate.r}R`}</span>}
               </div>
             )}
           </div>
@@ -295,7 +294,7 @@ export default function SimulateScreen() {
                 ) : plan ? (
                   <div className="space-y-2 text-sm">
                     <div className="grid grid-cols-2 gap-2">
-                      <Stat label="Mapped entry" value={plan.mapped.entry} sub={`stop ${plan.mapped.sl}`} />
+                      <Stat label="Mapped entry" value={plan.mapped.entry} sub="no stop until the entry" />
                       <Stat label={`Close ${sell ? "below" : "above"}`} value={stepNow ? stepNow.level : "-"} tone="text-sky-300" sub={stepNow ? `${Math.max(stepNow.gap, 0).toFixed(2)} ATR away` : "after the first candle"} />
                     </div>
                     <p className="text-xs text-slate-400">

@@ -41,7 +41,7 @@ export default function WatchCard() {
       <div className="flex items-center gap-2"><BellRing size={16} className="text-red-400" /><h3 className="text-sm font-semibold">Alerts and confirmation watch</h3></div>
       <p className="text-[11px] text-slate-500 leading-relaxed">
         A mapped setup is a place to look, not an entry. When the trading line maps one you get a Telegram message, then the next {d?.rules?.window ? d.rules.window * 5 : 60} minutes of M5 candles are
-        watched for a structure shift back in the trade direction (an M5 close back through the move that made the retest). If price reaches the stop first, the setup is cancelled. A confirmed setup <b className="text-slate-300">is the entry</b>: the bot places its orders on the next candle (when it is running), and Simulate and every record use the same entry.
+        watched for a structure shift back in the trade direction (an M5 close back through the move that made the retest). There is no stop while it waits: if nothing confirms in that time the setup simply expires. A confirmed setup <b className="text-slate-300">is the entry</b>, remapped, with its stop set from the new entry just beyond the pullback extreme: the bot places its orders on the next candle (when it is running), and Simulate and every record use the same entry and stop.
       </p>
 
       {tg && (
@@ -75,7 +75,7 @@ export default function WatchCard() {
         <div className="space-y-1">
           {(d?.active ?? []).map((w) => (
             <div key={w.id} className="flex items-center justify-between gap-2 rounded-md bg-slate-950/60 px-2.5 py-1.5 text-xs">
-              <span className="text-slate-200">{w.label} <span className={w.side === "sell" ? "text-rose-300" : "text-emerald-300"}>{w.side.toUpperCase()}</span> <span className="text-slate-500">at {w.entry.toFixed(2)}, stop {w.sl.toFixed(2)}</span></span>
+              <span className="text-slate-200">{w.label} <span className={w.side === "sell" ? "text-rose-300" : "text-emerald-300"}>{w.side.toUpperCase()}</span> <span className="text-slate-500">zone {w.entry.toFixed(2)}, no stop yet</span></span>
               <span className="text-sky-300 flex-none">{w.minutes_left} min left</span>
             </div>
           ))}
@@ -84,10 +84,9 @@ export default function WatchCard() {
 
       {cmp?.paired > 0 && (
         <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2.5 text-xs space-y-1">
-          <p className="font-semibold text-slate-200">The same {cmp.paired} signals, entered two ways (the second is the strategy)</p>
-          <p className="text-slate-400">Immediately at the mapped price (no longer traded): {cmp.immediate.n} trades, <b className="text-slate-200">{sign(cmp.immediate.sum_r)}{cmp.immediate.sum_r}R</b>{cmp.immediate.avg_r != null && ` (${sign(cmp.immediate.avg_r)}${cmp.immediate.avg_r}R each ±${cmp.immediate.ci ?? "?"})`}</p>
-          <p className="text-slate-400">After the confirmation (the strategy): {cmp.confirmed.n} trades, <b className="text-slate-200">{sign(cmp.confirmed.sum_r)}{cmp.confirmed.sum_r}R</b>{cmp.confirmed.avg_r != null && ` (${sign(cmp.confirmed.avg_r)}${cmp.confirmed.avg_r}R each ±${cmp.confirmed.ci ?? "?"})`}</p>
-          <p className="text-slate-500">Cancelled {cmp.cancelled.n} (entering at once scored {sign(cmp.cancelled.immediate_sum_r)}{cmp.cancelled.immediate_sum_r}R on them) · expired {cmp.expired.n} ({sign(cmp.expired.immediate_sum_r)}{cmp.expired.immediate_sum_r}R at once).
+          <p className="font-semibold text-slate-200">{cmp.paired} setups finished: {cmp.confirmed.n} confirmed and traded</p>
+          <p className="text-slate-400">The strategy: <b className="text-slate-200">{sign(cmp.confirmed.sum_r)}{cmp.confirmed.sum_r}R</b>{cmp.confirmed.avg_r != null && ` (${sign(cmp.confirmed.avg_r)}${cmp.confirmed.avg_r}R each ±${cmp.confirmed.ci ?? "?"})`}</p>
+          <p className="text-slate-500">Expired {cmp.expired.n} · no room left {cmp.cancelled.n} (no trade, no stop: a setup only has a stop once its entry confirms).
             {" "}By form: {["choch", "displacement", "rejection", "engulf"].filter((k) => cmp.by_kind?.[k]?.n).map((k) => `${{ choch: "structure shift", displacement: "displacement", rejection: "rejection", engulf: "engulfing" }[k]} ${cmp.by_kind[k].n} trades, ${sign(cmp.by_kind[k].avg_r)}${cmp.by_kind[k].avg_r}R`).join(" · ") || "none yet"}.</p>
           {cmp.by_grade && (cmp.by_grade.A.n > 0 || cmp.by_grade.B.n > 0) && (
             <div className="border-t border-slate-800 pt-1.5 space-y-0.5">
@@ -101,7 +100,12 @@ export default function WatchCard() {
                   <p key={k} className="text-slate-400">{name}: with it {w.n} trades{w.avg_r != null && ` (${sign(w.avg_r)}${w.avg_r}R each)`} · against it {a.n} trades{a.avg_r != null && ` (${sign(a.avg_r)}${a.avg_r}R each)`}</p>
                 );
               })}
-              {cmp.by_tag?.late?.n > 0 && <p className="text-slate-400">Signals closing at broker hour 21 or later: {cmp.by_tag.late.n} trades ({sign(cmp.by_tag.late.avg_r)}{cmp.by_tag.late.avg_r}R each) · earlier: {cmp.by_tag.not_late.n} trades ({sign(cmp.by_tag.not_late.avg_r)}{cmp.by_tag.not_late.avg_r}R each)</p>}
+              {["us_open", "us_late", "overnight"].some((k) => cmp.by_tag?.[k]?.n > 0) && (
+                <p className="text-slate-400">Session: {[["us_open", "US open"], ["us_late", "US afternoon"], ["overnight", "overnight"]].map(([k, name]) => { const b = cmp.by_tag?.[k]; return b ? `${name} ${b.n} trades${b.avg_r != null ? ` (${sign(b.avg_r)}${b.avg_r}R each)` : ""}` : null; }).filter(Boolean).join(" · ")}</p>
+              )}
+              {(cmp.by_tag?.weekend?.n > 0 || cmp.by_tag?.weekday?.n > 0) && (
+                <p className="text-slate-400">Weekdays: {cmp.by_tag.weekday.n} trades{cmp.by_tag.weekday.avg_r != null && ` (${sign(cmp.by_tag.weekday.avg_r)}${cmp.by_tag.weekday.avg_r}R each)`} · weekend: {cmp.by_tag.weekend.n} trades{cmp.by_tag.weekend.avg_r != null && ` (${sign(cmp.by_tag.weekend.avg_r)}${cmp.by_tag.weekend.avg_r}R each)`}</p>
+              )}
               <p className="text-[11px] text-slate-600">These splits were found on the history, so the history cannot confirm them. Judge them on live trades only, after about 40.</p>
             </div>
           )}
@@ -125,7 +129,7 @@ export default function WatchCard() {
                 <div key={w.id} className="py-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-300">#{w.id} {w.label} {w.side} · <span className={cls}>{label}{w.kind ? ` (${w.kind})` : ""}</span>{w.grade && <span className={`ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${w.grade === "A" ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>{w.grade}</span>}</span>
-                    <span className="text-slate-400 flex-none">{w.status === "confirmed" ? (w.final ? `${sign(w.r)}${w.r?.toFixed(2)}R` : "running") : "no trade"}{w.immediate?.r != null ? ` · at once ${sign(w.immediate.r)}${w.immediate.r}R` : ""}</span>
+                    <span className="text-slate-400 flex-none">{w.status === "confirmed" ? (w.final ? `${sign(w.r)}${w.r?.toFixed(2)}R` : "running") : "no trade"}</span>
                   </div>
                   {w.why && <p className="text-[11px] text-slate-500">{w.why}</p>}
                 </div>

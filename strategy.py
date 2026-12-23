@@ -1,10 +1,12 @@
 """THE strategy, in one place. Analysis, Simulate, the saved records, the forward test and the bot's orders all come from here.
 
-    1. The engine (structure.py) maps a setup: a validated lower high / higher low inside the external trend, with the H1
-       trend agreeing and at least 1R of room. That gives the entry zone, the stop and the previous extreme.
+    1. The engine (structure.py) maps a setup on M15: a validated lower high / higher low inside the external trend (swings
+       of STRUCT_K = 2 ATR), with the H4 external trend agreeing and at least 1R of room. That gives the entry zone, the
+       stop and the previous extreme.
     2. The setup is NOT an entry. The next M5 candles are watched (watch.py) for a structure shift back in the trade
-       direction. Price reaching the stop first cancels the setup; 60 minutes with nothing expires it.
-    3. On confirmation the trade is a market order on the next candle: the same stop, three orders (1R, the previous
+       direction. There is no stop while it waits (the mapped stop is only a reference); 3 hours with nothing expires it.
+    3. On confirmation the setup is remapped and traded as a market order on the next candle, with the stop set from that new
+       entry (just beyond the pullback extreme made since the signal), three orders (1R of that new risk, the previous
        extreme, a runner), stop to breakeven at 1R, then trailing.
 
 The numbers are fixed here and are not settings. To change the strategy, change this file and bump STRATEGY_VERSION in main.py,
@@ -15,10 +17,40 @@ from __future__ import annotations
 
 from bisect import bisect_left
 
+import clock as clockmod
 import watch as watchmod
 from sim import simulate
+from structure import EXT_K, _internal, aggregate, event_trend_series, htf_trend_series
 
 RUNNER_R = 50.0  # the simulator's name for "no take-profit"
+
+STRUCT_K = EXT_K  # external swing size, in ATR (the one number lives in structure.py so every default agrees)
+HTF_MINUTES = 240  # the bias timeframe: H4 (M15 structure against H4 bias, a 16x step; H1 was only 4x)
+
+
+def htf_candles(m5: list[dict], setting) -> list[dict]:
+    """The bias timeframe's candles from broker-clock M5 candles. They are UTC-aligned (an H4 candle starts at 00, 04, 08 ...
+    UTC, like the ones on most Bitcoin charts); each candle's time is then put back on the broker clock so it can be compared
+    with M15 candle times. `setting` = the broker-clock setting ("auto" or a fixed number of hours)."""
+    shifted = [dict(b, time=clockmod.to_utc(setting, b["time"])) for b in m5]
+    out = aggregate(shifted, HTF_MINUTES)
+    for c in out:
+        c["time"] = clockmod.to_broker(setting, c["time"])
+    return out
+
+
+def htf_series(candles: list[dict], crypto: bool = True) -> dict | None:
+    """Everything the strategy and the chart need from the bias timeframe, built once: `ends` (candle open times, broker
+    clock), `trend_at` / `ext` (external trend after each candle, the shape `structure.analyze(htf_pre=...)` takes), `int`
+    (the internal tier's trend after each candle), `events` (external breaks) and `ev_i` (their candle indexes)."""
+    if len(candles) < 40:
+        return None
+    s = htf_trend_series(candles, crypto)
+    s["int"] = event_trend_series(candles, _internal(candles, 3, crypto)["events_all"], crypto)[0]
+    s["events"] = s["ext"]["events"]
+    s["ev_i"] = [e["i"] for e in s["events"]]
+    s["done"] = [t + HTF_MINUTES * 60 for t in s["ends"]]  # when each candle completed (broker clock)
+    return s
 
 # Every rule of the strategy that used to be a setting. main.sim_cfg() applies these over anything stored in the database.
 STRATEGY_CFG = {
@@ -73,6 +105,6 @@ def confirm_trade(
         tps = [RUNNER_R if x == 0 else x for x in ev["ladder"]]
         out["res"] = simulate(
             prev, rest, "Reversal Down" if side == "sell" else "Reversal Up", ev["price"], 1.0,
-            rr, point, fill_bars, sl, "market", tps, **manage,
+            rr, point, fill_bars, ev["sl"], "market", tps, **manage,
         )  # fmt: skip
     return out

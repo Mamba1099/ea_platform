@@ -97,8 +97,8 @@ export default function DashboardScreen() {
         </Card>
       )}
 
-      {[["by_htf", "Results by higher timeframe", "With = the H1 (and M30) bias agreed with the trade direction when it formed.", ["with", "mixed", "against", "unknown"], { with: "With", mixed: "Mixed", against: "Against", unknown: "Unknown" }],
-        ["by_session", "Results by session", "UTC: Asian 22-07, London 07-12, New York 12-22.", ["asian", "london", "newyork"], { asian: "Asian", london: "London", newyork: "New York" }]].map(([key, title, note, order, names]) =>
+      {[["by_htf", "Results by higher timeframe", "With = the H4 (and the lower timeframes) bias agreed with the trade direction when it formed.", ["with", "mixed", "against", "unknown"], { with: "With", mixed: "Mixed", against: "Against", unknown: "Unknown" }],
+        ["by_session", "Results by session", "Bitcoin follows the US stock market (New York time): US open 08-12, US afternoon 12-19, overnight 19-08 (Asia and Europe).", ["us_open", "us_late", "overnight", "asian", "london", "newyork"], { us_open: "US open", us_late: "US afternoon", overnight: "Overnight", asian: "Asian", london: "London", newyork: "New York" }]].map(([key, title, note, order, names]) =>
         d?.[key] && Object.keys(d[key]).length > 0 && (
           <Card key={key}>
             <h2 className="text-sm font-semibold mb-1">{title}</h2>

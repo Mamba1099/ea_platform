@@ -2,7 +2,7 @@ import { useNavigate } from "react-router-dom";
 import { Activity, Radio, ScanText, Play } from "lucide-react";
 
 const STEPS = [
-  [Radio, "Live sync", "MT5 pushes gold & BTC candles to your local database."],
+  [Radio, "Live sync", "MT5 pushes Bitcoin candles to your local database."],
   [ScanText, "Analyse", "Read the market structure and see where the strategy maps entries."],
   [Play, "Simulate", "Replay the signal on real bars with spread and stop-first rules."],
 ];
@@ -17,7 +17,7 @@ export default function Welcome() {
         </div>
         <h1 className="text-2xl md:text-5xl font-bold tracking-tight">GoldSync</h1>
         <p className="mt-2 text-sm text-slate-400 md:text-lg md:mt-3">
-          Test whether your options-chain read on gold actually works, with an unedited forward record.
+          Test whether your Bitcoin market-structure read actually works, with an unedited forward record.
         </p>
 
         <div className="mt-5 md:mt-10 grid gap-2 md:gap-3 md:grid-cols-3 text-left">

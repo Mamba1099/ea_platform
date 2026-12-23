@@ -24,10 +24,10 @@ export default function SignalStrip({ list, value, onPick, off = 0 }) {
               <span className={`flex items-center gap-1 text-sm font-semibold ${sell ? "text-rose-400" : "text-emerald-400"}`}>
                 {sell ? <ArrowDown size={15} /> : <ArrowUp size={15} />}{sell ? "SELL" : "BUY"}
               </span>
-              <span className="text-[11px] text-slate-500">{(a.result.symbol || "XAUUSD.m").replace("USD.m", "")} #{a.id}</span>
+              <span className="text-[11px] text-slate-500">{(a.result.symbol || "BTCUSD.m").replace("USD.m", "")} #{a.id}</span>
             </div>
             <p className="text-xs text-slate-300 mt-1">{Number(a.result.level).toFixed(2)}</p>
-            <p className="text-[11px] text-slate-500">{dayTime(a.created_at, off)}</p>
+            <p className="text-[11px] text-slate-500">{a.created_b != null ? dayTime(a.created_b, 0) : dayTime(a.created_at, off)}</p>
             <p className={`text-xs font-semibold mt-1 ${col}`}>{label(a)}</p>
           </button>
         );
