@@ -10,6 +10,7 @@ import LivePlans from "../components/LivePlans";
 import { TfStrip, EntryChips } from "../components/ContextChips";
 import BiasBar from "../components/BiasBar";
 import Candidates from "../components/Candidates";
+import EarlyRead, { EarlyStrip } from "../components/EarlyRead";
 
 const fmt = (t) => new Date(t * 1000).toISOString().slice(5, 16).replace("T", " ");
 const ago = (s) => (s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
@@ -27,7 +28,7 @@ const resultText = (e) => (e.result === "win" ? `Win +${e.r}R` : e.result === "l
 
 // What the M5 confirmation watch did with a mapped setup: a setup is a place to look, and only counts once it is confirmed
 const watchLine = (e) =>
-  e.watch === "confirmed" ? `Confirmed on M5 (${e.confirm_kind === "choch" ? "structure shift" : e.confirm_kind}) at ${e.confirm_price?.toFixed(2)}, then traded`
+  e.watch === "confirmed" ? (e.not_touched ? `Confirmed on M5 at ${e.confirm_price?.toFixed(2)}, but no candle touched that entry level in time: no trade, no stop` : `Confirmed on M5 (${e.confirm_kind === "choch" ? "structure shift" : e.confirm_kind}) at ${e.confirm_price?.toFixed(2)}, touched, then traded`)
     : e.watch === "watching" ? "Waiting for the M5 confirmation: not traded yet"
       : e.watch_why ? `No trade: ${e.watch_why.replace(/\s*No entry\.$/, "")}`
         : e.watch ? "No trade" : null;
@@ -45,6 +46,8 @@ export default function Analysis() {
   const [focus, setFocus] = useState(null);
   const [showLevels, setShowLevels] = useState(true);
   const [showExt, setShowExt] = useState(true);
+  const [showEarly, setShowEarly] = useState(true);
+  const [showFiltered, setShowFiltered] = useState(true);
   const [showCtx, setShowCtx] = useState(false);
   const [parity, setParity] = useState(null);
   const symbol = useStore((s) => s.symbol);
@@ -100,13 +103,13 @@ export default function Analysis() {
   const rm = entry?.remap;
   const farTp = rm?.legs?.filter((l) => !l.runner && l.price != null).at(-1)?.price ?? null;
   const trade = entry && (rm
-    ? { direction: entry.dir, entry: rm.fill_price, sl: rm.sl, tp: farTp, fillIdx: idxAt(rm.fill_time ?? rm.time), exitIdx: entry.exit_i, exitPrice: entry.exit_price ?? null,
+    ? { direction: entry.dir, entry: rm.entry_level ?? rm.fill_price, sl: rm.sl, tp: farTp, fillIdx: idxAt(rm.fill_time ?? rm.time), exitIdx: entry.exit_i, exitPrice: entry.exit_price ?? null,
         r: entry.r, status: entry.result === "open" ? "open" : "closed" }
-    : { direction: entry.dir, level: entry.entry, sl: entry.sl, fillIdx: null, status: "open" });
+    : { direction: entry.dir, level: entry.entry, fillIdx: null, status: "open" });
   const stale = data && !atStr && data.age_s > 1800;
 
   return (
-    <div className="p-4 md:p-8 space-y-4">
+    <div className="p-4 md:p-8 xl:p-10 space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold">Analysis</h1>
@@ -137,6 +140,12 @@ export default function Analysis() {
         <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="A swing counts as external when price closed at least 3 ATR away from it">
           <input type="checkbox" checked={showExt} onChange={(e) => setShowExt(e.target.checked)} className="accent-amber-500" /> External structure
         </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="Entries the strategy filters out (for example a buy against the H4 trend). They are drawn hollow and grey and are never traded">
+          <input type="checkbox" checked={showFiltered} onChange={(e) => setShowFiltered(e.target.checked)} className="accent-amber-500" /> Filtered entries
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="Where a turn showed up after each signal (rejection, displacement or engulfing candle), with its own stop. Tracked only: it never places an order and is not part of the strategy">
+          <input type="checkbox" checked={showEarly} onChange={(e) => setShowEarly(e.target.checked)} className="accent-violet-500" /> Early read
+        </label>
         <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer" title="Session, premium / discount, room to the next liquidity level and trend or choppy. Descriptive only: none of it blocks an entry">
           <input type="checkbox" checked={showCtx} onChange={(e) => setShowCtx(e.target.checked)} className="accent-amber-500" /> Context chips
         </label>
@@ -154,11 +163,11 @@ export default function Analysis() {
       {busy && !data && <p className="text-sm text-slate-500 flex items-center gap-2"><Loader2 size={16} className="animate-spin" /> Reading the market...</p>}
 
       {data && (
-        <div className="grid gap-4 xl:grid-cols-3 xl:items-start">
+        <div className="grid gap-4 xl:grid-cols-3 2xl:gap-6 xl:items-start">
           {/* chart + entries */}
           <div className="xl:col-span-2 xl:col-start-1 xl:row-start-1 space-y-3 min-w-0">
             <BiasBar bar={data.bias_bar} />
-            <div className={full ? "fixed inset-0 z-[60] bg-slate-950 flex flex-col pb-safe" : "rounded-xl overflow-hidden border border-slate-800 bg-slate-950"}>
+            <div className={full ? "fixed inset-0 z-60 bg-slate-950 flex flex-col pb-safe" : "rounded-xl overflow-hidden border border-slate-800 bg-slate-950"}>
               <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 text-xs text-slate-400">
                 <span><b className="text-slate-200">{data.symbol.replace(".m", "")}</b> · {data.tf === 60 ? "H1" : `M${data.tf}`} · {data.bars.length} candles · scroll to zoom, drag to move</span>
                 {parity?.checked > 0 && (
@@ -171,8 +180,8 @@ export default function Analysis() {
                   {full ? <><Minimize size={14} /> Exit</> : <><Maximize size={14} /> Full screen</>}
                 </button>
               </div>
-              <div className={full ? "flex-1 min-h-0" : "h-[60dvh] min-h-[360px] md:h-[64dvh] md:min-h-[460px]"}>
-                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} candidates={data.candidates} plans={data.plans} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} />
+              <div className={full ? "flex-1 min-h-0" : "h-[60dvh] min-h-90 md:h-[64dvh] md:min-h-115"}>
+                <CandleChart bars={bars} upto={last} tf={data.tf} trade={trade} structure={data.structure} entries={data.entries} candidates={data.candidates} plans={data.plans} focus={focus} levels={showLevels ? data.context?.levels : null} showExt={showExt} showEarly={showEarly} showFiltered={showFiltered} />
               </div>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -180,6 +189,7 @@ export default function Analysis() {
               <b className="text-sky-400">Dashed BOS</b> = close through a swing in the trend direction, <b className="text-fuchsia-400">solid MSS</b> = close through the protected level against the trend.
               Solid arrows are the strategy entries; hollow dashed arrows are internal candidates (tracked only, not traded).
             </p>
+            {showEarly && <EarlyStrip summary={data.early} />}
             <Candidates list={data.candidates} onShow={(c) => { setFocus({ idx: c.i, key: Date.now() }); window.scrollTo?.({ top: 0 }); }} />
           </div>
 
@@ -238,11 +248,12 @@ export default function Analysis() {
                     {e.target_r != null && <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-200">target {e.target_r}R</span>}
                   </div>
                   {e.blocked && <p className="text-[11px] text-amber-300 mt-1">Filtered: {e.blocked_why}</p>}
+                  {showEarly && !e.blocked && <EarlyRead early={e.early} side={e.side} />}
                   {e.remap ? (
                     <div className="mt-2 text-xs rounded-lg border border-sky-900/60 bg-sky-500/5 p-2">
                       <p className="text-[11px] text-slate-400">Mapped at {e.entry.toFixed(2)} and waited (no stop while waiting). Remapped after the M5 confirmation, with the stop set from the new entry just beyond the pullback extreme, and played out from here:</p>
                       <div className="grid grid-cols-3 gap-2 mt-1.5">
-                        <div><p className="text-slate-500">Entry</p><p className="font-semibold">{e.remap.fill_price.toFixed(2)}</p></div>
+                        <div><p className="text-slate-500">Entry (touched)</p><p className="font-semibold">{(e.remap.entry_level ?? e.remap.fill_price).toFixed(2)}</p>{e.side === "buy" && e.remap.spread ? <p className="text-[10px] text-slate-500">+ {e.remap.spread.toFixed(2)} spread</p> : null}</div>
                         <div><p className="text-slate-500">Stop</p><p className="font-semibold">{e.remap.sl.toFixed(2)}</p></div>
                         <div><p className="text-slate-500">Risk (1R)</p><p className="font-semibold">{e.remap.risk.toFixed(2)}</p></div>
                       </div>
@@ -272,7 +283,7 @@ export default function Analysis() {
                 </div>
               ))}
             </div>
-            <p className="text-[11px] text-slate-500">The results above are a quick read on {data.tf === 60 ? "H1" : `M${data.tf}`} candles (stop checked before target). "Simulate" saves the signal and replays it on M5 bars with spread; that one is recorded in History.</p>
+            <p className="text-[11px] text-slate-500">The results above are the strategy played out on M5 candles with spread: a mapped setup has no stop while it waits, and only when a candle touches the new entry level (where the confirming M5 candle closed) does the trade, and its stop, start (set from the new entry, checked before the target). A setup that never confirms is "No trade" (0R). "Simulate" saves the signal and replays the same thing step by step; that one is recorded in History.</p>
           </div>
         </div>
       )}

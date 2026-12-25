@@ -1,3 +1,4 @@
+import { EarlyStrip } from "./EarlyRead";
 import { useState } from "react";
 import { Loader2 } from "lucide-react";
 import { downloadReplay, getMappedReport } from "../api";
@@ -67,6 +68,7 @@ export default function ReplayReport({ profile, label }) {
               </tbody>
             </table>
           </div>
+          <EarlyStrip summary={rep.early} />
           <p className="text-[11px] text-slate-500">Avg R is the average per order; the number after ± is the margin of error. Entries that were never filled or are still open are not counted as trades. {t.passing.mapped < 100 ? "This sample is small, so a few trades can swing every line. " : ""}The rows by session, location, regime and room are descriptions of the same trades, split different ways: with this few trades a gap between two rows is usually luck, so none of them is a reason to filter anything yet. These are the same candles the rules were built on, so this tells you how the rules behaved, not how they will behave.</p>
           <button onClick={() => downloadReplay(profile, days).catch((e) => setErr(e.message))} className="text-[11px] text-blue-400 hover:underline">Download every entry as CSV</button>
         </div>

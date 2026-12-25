@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import html
 
-WATCH_VERSION = "w5"
+WATCH_VERSION = "w6"
 WATCH_RULES = {
     "forms": ["choch"],  # which confirmations count: choch, rejection, displacement, engulf
     "window": 36,  # M5 candles to wait (3 hours). With no stop while waiting, a longer wait kept finding good entries (the new entry can be far below the mapped zone for a buy, far above it for a sell): over a year 60 min = +0.25R, 120 min = +0.29R, 180 min = +0.30R, 240 min = +0.32R per trade (in-sample)
@@ -385,7 +385,7 @@ def confirmed_text(
             "<b>Targets</b>",
             *_target_lines(side, px, risk, ladder, leg),
             "",
-            "\U0001f4cc This is the entry. If the bot is running it places the orders on the next candle.",
+            "\U0001f4cc This is the entry LEVEL. It only becomes a trade when price touches it (up to 60 minutes); until then there is no trade and no stop. If the bot is running it sends the orders now, and the EA skips them if price has already run away from this level.",
             f"<i>Setup #{mapped_id}</i>",
         ]
     )

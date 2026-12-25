@@ -105,11 +105,12 @@ export default function BotScreen() {
         <img src={bg} alt="" className="w-full h-full object-cover object-top opacity-55" />
         <div className="absolute inset-0 bg-gradient-to-b from-red-950/60 via-black/55 to-black" />
       </div>
-    <div className="px-4 pt-6 pb-8 md:px-8 space-y-5 max-w-xl mx-auto">
+    <div className="px-4 pt-6 pb-8 md:px-8 xl:px-10 space-y-5 max-w-screen-2xl mx-auto">
       {err && <p className="text-sm text-rose-300 bg-rose-950/60 border border-rose-800 rounded-lg p-3">{err}</p>}
 
-      {/* hero: avatar, title, status */}
-      <section className="flex flex-col items-center text-center">
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_minmax(340px,0.9fr)] xl:items-center">
+        {/* hero: avatar, title, status */}
+        <section className="flex flex-col items-center text-center">
         <div className={`rounded-full ${redGlow} transition-shadow`}><BotMark on={running} size={190} /></div>
         <p className="mt-5 text-sm text-slate-400">Your trading with</p>
         <h1 className="mt-1 text-3xl md:text-4xl font-black uppercase tracking-[0.18em] text-white leading-tight" style={glowText}>GoldSync Bot</h1>
@@ -121,10 +122,10 @@ export default function BotScreen() {
           <span className={running ? "text-emerald-400 font-semibold" : "text-slate-400"}>{running ? "Running" : "Stopped"}</span>
           <span className={`font-bold px-1.5 py-0.5 rounded ${live ? "bg-red-500/25 text-red-300" : "bg-violet-500/20 text-violet-300"}`}>{live ? "LIVE" : "DRY RUN"}</span>
         </p>
-      </section>
+        </section>
 
-      {/* round controls: MT5 · START/STOP · SYMBOLS */}
-      <section className="flex items-center justify-center gap-5 md:gap-8">
+        {/* round controls: MT5 · START/STOP · SYMBOLS */}
+        <section className="flex items-center justify-center gap-5 md:gap-8">
         <button onClick={() => { setShowMt5((v) => !v); setShowSym(false); }} aria-label="MT5 connection"
           className={`relative w-[84px] h-[84px] md:w-24 md:h-24 rounded-full border-2 bg-gradient-to-b from-red-950/80 to-black flex flex-col items-center justify-center gap-1 text-red-400 active:scale-95 transition ${showMt5 ? "border-red-400 shadow-[0_0_22px_rgba(239,68,68,0.7)]" : "border-red-600/80 shadow-[0_0_14px_rgba(239,68,68,0.35)]"}`}>
           <Plug size={26} />
@@ -145,7 +146,8 @@ export default function BotScreen() {
           <LineChart size={26} />
           <span className="text-[10px] font-black tracking-widest">PAIRS</span>
         </button>
-      </section>
+        </section>
+      </div>
 
       {/* wide bot bar */}
       <div className="rounded-full bg-gradient-to-r from-red-700 via-red-600 to-red-700 py-3.5 px-5 text-center shadow-[0_0_22px_rgba(239,68,68,0.45)]">
@@ -165,6 +167,7 @@ export default function BotScreen() {
         <Link to="../settings" className="text-slate-500 hover:text-slate-200" aria-label="Bot settings"><Cog size={16} /></Link>
       </div>
 
+      <div className="grid gap-5 xl:grid-cols-2 xl:items-start">
       {showMt5 && (
         <section className="rounded-2xl border border-red-900/60 bg-black/50 p-4">
           <Mt5Panel link={link} symbols={symbols} />
@@ -189,7 +192,7 @@ export default function BotScreen() {
 
       {/* terminal: logs and the analyzer's signals */}
       {showTerm && (
-        <section className="rounded-2xl border border-red-900/60 bg-black overflow-hidden">
+        <section className="rounded-2xl border border-red-900/60 bg-black overflow-hidden xl:col-span-2">
           <div className="flex items-center justify-between px-3 py-2 bg-slate-950 border-b border-slate-800">
             <span className="flex items-center gap-2 text-xs font-semibold text-slate-300"><TerminalSquare size={14} className="text-red-500" /> Bot terminal</span>
             <span className={`text-[10px] font-bold ${running ? "text-emerald-400" : "text-slate-500"}`}>{running ? "LIVE FEED" : "STOPPED"}</span>
@@ -211,7 +214,7 @@ export default function BotScreen() {
       <WatchCard />
 
       {/* forward test: what the strategy really did, per timeframe */}
-      <section className="rounded-2xl border border-red-900/60 bg-black/50 p-3 md:p-4">
+      <section className="rounded-2xl border border-red-900/60 bg-black/50 p-3 md:p-4 xl:col-span-2">
         <h3 className="text-sm font-semibold">Forward test</h3>
         <div className="flex items-start justify-between gap-2 mb-2">
         <p className="text-[11px] text-slate-500">Every recorded signal with a finished outcome, scored by the simulator under the bot's rules. R is the average per order. A result is only meaningful once it has about {fwd?.need ?? 800} trades. The verdict follows fixed rules (30 trades before any reading, a fail from 150, a pass from 200 only if positive in both halves and on both pairs). It never changes any setting by itself.</p>
@@ -268,6 +271,7 @@ export default function BotScreen() {
           ))}
         </div>
       </section>
+      </div>
     </div>
     </div>
   );

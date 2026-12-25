@@ -43,13 +43,13 @@ export default function SettingsScreen() {
   const logout = () => { useStore.getState().logout(); nav("/welcome", { replace: true }); };
 
   return (
-    <div className="p-4 md:p-8 space-y-4">
+    <div className="p-4 md:p-8 xl:p-10 space-y-5">
       <header>
         <h1 className="text-2xl font-bold">Settings</h1>
         <p className="text-sm text-slate-400">Configuration</p>
       </header>
 
-      <div className="grid gap-3 md:grid-cols-2 md:items-start">
+      <div className="grid gap-4 md:grid-cols-2 xl:gap-5 md:items-start">
         <Card icon={Plug} tone="text-red-400" title="MT5 account">
           <Mt5Panel link={link} symbols={symbols} />
           <p className="text-[11px] text-slate-500 mt-3">The EA links the account: it reports the login and sends the orders. No MT5 password is ever stored here.</p>
@@ -76,10 +76,10 @@ export default function SettingsScreen() {
               </p>
               <ol className="space-y-2 text-xs text-slate-300 list-decimal pl-4 leading-relaxed">
                 <li><b>Setup.</b> On M15, a confirmed lower high (or higher low) inside the external trend (swings of at least 2 ATR), validated by an external break of structure,
-                  with the H4 external trend in agreement and at least 1R of room to the previous extreme. The mapped stop sits beyond that swing, but it is only a reference: nothing happens when price goes through it.</li>
+                  with the H4 external trend in agreement and at least 1R of room to the previous extreme. A mapped setup has no stop: the stop is only set from the new entry, once a candle touches it.</li>
                 <li><b>Confirmation.</b> A setup is not an entry. For up to {sim.watch?.window * 5} minutes the M5 candles are watched for a structure shift:
                   price returns to the zone, then a candle closes back through the move that made the retest. If nothing forms in that time, there is no trade. There is no stop while it waits.</li>
-                <li><b>Entry.</b> The setup is remapped at the confirmation: a market order on the next candle, with the stop set from that new entry, just beyond the pullback extreme made since the signal,
+                <li><b>Entry.</b> The setup is remapped at the confirmation. The new entry is a price LEVEL, where the confirming candle closed: there is no trade and no stop until a candle touches it (up to 60 minutes; otherwise no fill). Then the stop is set from that new entry, just beyond the pullback extreme made since the signal,
                   and three orders measured on that new risk: 1R, the previous extreme, and a runner. The stop moves to breakeven
                   at {sim.manage_be_r}R, then trails {sim.manage_trail_r}R behind the best price from {sim.manage_trail_start_r}R.</li>
                 <li><b>Grade.</b> Every confirmed setup is traded, and labelled by the room left at the real entry: grade A has 1.2R or more to the previous

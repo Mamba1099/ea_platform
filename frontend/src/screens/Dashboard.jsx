@@ -50,8 +50,8 @@ export default function DashboardScreen() {
   ];
 
   return (
-    <div className="p-4 md:p-8 space-y-4">
-      <header>
+    <div className="p-4 md:p-8 xl:p-10 space-y-5">
+      <header className="flex flex-wrap items-end justify-between gap-3">
         <h1 className="text-2xl font-bold">Dashboard</h1>
         <p className="text-sm text-slate-400">What the system is doing right now</p>
       </header>
@@ -118,8 +118,8 @@ export default function DashboardScreen() {
           </Card>
         ))}
 
-      <div className="grid gap-3 md:grid-cols-2">
-        <Card>
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <Card className="xl:col-span-1">
           <h2 className="text-sm font-semibold mb-2">Equity curve (R)</h2>
           <Curve points={d?.curve ?? []} />
           {d?.trades < 30 && <p className="text-[11px] text-slate-500 mt-2">Under 30 trades: treat results as noise, not proof.</p>}
@@ -130,7 +130,7 @@ export default function DashboardScreen() {
           {d?.last ? (
             <div className="text-sm space-y-1">
               <p>{d.last.setup ?? d.last.signal ?? "No signal"}</p>
-              {d.last.level != null && <p className="text-xs text-slate-400">Entry {Number(d.last.level).toFixed(2)}{d.last.sl != null && ` · stop ${Number(d.last.sl).toFixed(2)} · target ${Number(d.last.tp).toFixed(2)}`}</p>}
+              {d.last.level != null && <p className="text-xs text-slate-400">Entry level {Number(d.last.level).toFixed(2)}</p>}
               <p className="text-xs text-slate-500">{new Date(d.last.created_at * 1000).toLocaleString()}</p>
             </div>
           ) : <p className="text-xs text-slate-500">Nothing yet. Open Analysis and simulate an entry the strategy found.</p>}

@@ -117,7 +117,7 @@ export default function SimulateScreen() {
     return v;
   }, [res, upto]);
   const trade = useMemo(() => res && {
-    direction: res.direction, level: plan ? null : res.level, tps: plan?.tps, entry: res.entry, sl: slNow ?? res.sl, sl0: res.sl, tp: res.tp,
+    direction: res.direction, level: plan ? null : res.level, tps: plan?.tps, entry: res.fill_bid ?? res.entry, sl: slNow ?? res.sl, sl0: res.sl, tp: res.tp,
     fillIdx: res.fill_idx, exitIdx: res.exit_idx, exitPrice: res.exit_price, r: res.r, status: res.status,
   }, [res, slNow, plan]);
 
@@ -177,7 +177,7 @@ export default function SimulateScreen() {
         </div>
         {m?.filled
           ? <span className={`text-xs font-bold px-2 py-1 rounded-md ${m.r >= 0 ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"}`}>{sell ? "SELL" : "BUY"} {sgn(m.r)}R</span>
-          : <span className="hidden sm:block text-xs text-slate-500 truncate">{res.symbol} · scroll to zoom, drag to move · broker time · {res.mode === "market" ? `${sell ? "SELL" : "BUY"} at market` : `${sell ? "SELL" : "BUY"} limit ${res.level}`}</span>}
+          : <span className="hidden sm:block text-xs text-slate-500 truncate">{res.symbol} · scroll to zoom, drag to move · broker time · {res.entry_model === "confirmed" ? `${sell ? "SELL" : "BUY"} entry level, no trade or stop until a candle touches it` : `${sell ? "SELL" : "BUY"} limit ${res.level}`}</span>}
         <div className="flex items-center gap-1">
           {running && <span title="Following MT5: new candles are pulled in every 10 seconds" className="flex items-center gap-1 text-[11px] font-bold text-emerald-400 px-1.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />LIVE</span>}
           {res.structure && (
@@ -200,7 +200,7 @@ export default function SimulateScreen() {
   const TABS = [["timeline", "Timeline"], ["terminal", "Terminal"], ["setup", "Setup"]];
 
   return (
-    <div className="p-4 md:p-8 space-y-4">
+    <div className="p-4 md:p-8 xl:p-10 space-y-5">
       <header>
         <h1 className="text-2xl font-bold">Simulate</h1>
         <p className="text-sm text-slate-400">Replay a saved signal on real MT5 bars, from the order to the exit. Times are broker time, like the chart.</p>
@@ -241,7 +241,7 @@ export default function SimulateScreen() {
               </div>
             </div>
             <p className="text-[13px] md:text-sm text-slate-300 mt-3 border-t border-white/5 pt-2.5 md:pt-3">
-              {done ? story(res) : m.filled ? `${sell ? "Sell" : "Buy"} filled at ${res.entry}. Press play to watch it run, or drag the slider.` : res.watch ? `${sell ? "Sell" : "Buy"} confirmed. Entering on the next candle.` : `${sell ? "Sell" : "Buy"} limit placed at ${res.level}. Watching for price to come back to it.`}
+              {done ? story(res) : m.filled ? `${sell ? "Sell" : "Buy"} entry touched at ${res.fill_bid ?? res.entry}: the trade and its stop start here. Press play to watch it run, or drag the slider.` : res.watch ? `${sell ? "Sell" : "Buy"} confirmed. Waiting for a candle to touch the entry level: no trade and no stop until it does.` : `${sell ? "Sell" : "Buy"} limit placed at ${res.level}. Watching for price to come back to it.`}
             </p>
             {res.watch && (
               <div className="mt-2 text-[12px] text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -253,14 +253,20 @@ export default function SimulateScreen() {
             )}
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-3 lg:items-start">
-            <div className="min-w-0 lg:col-span-2 lg:col-start-1 lg:row-start-1">
+          <div className="grid gap-4 lg:grid-cols-3 2xl:grid-cols-4 2xl:gap-6 lg:items-start">
+            <div className="min-w-0 lg:col-span-2 2xl:col-span-3 lg:col-start-1 lg:row-start-1">
               {/* chart card: normal, or full-screen overlay (portal so no ancestor can clip it) */}
               {fs ? createPortal(chartCard, document.body) : chartCard}
             </div>
 
             {/* live trade panel */}
-            <div className="min-w-0 space-y-3 lg:col-start-3 lg:row-start-1 lg:row-span-2">
+            <div className="min-w-0 space-y-3 lg:col-start-3 2xl:col-start-4 lg:row-start-1 lg:row-span-2">
+              {res.filtered && (
+                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  <p className="font-semibold">The strategy filters this entry out</p>
+                  <p className="mt-0.5 text-amber-200/80">{res.filtered.replace(/^./, (c) => c.toUpperCase())}. The bot would not trade it: this replay only shows what would have happened.</p>
+                </div>
+              )}
               <Journey res={res} upto={upto} onJump={(i) => { setPlaying(false); setUpto(i); }} />
               <div className="rounded-2xl border border-slate-800 bg-slate-800/60 p-4">
                 <h3 className="text-sm font-semibold mb-3">{m.filled ? "Live trade" : plan ? "Waiting for the entry" : "Order"}</h3>
@@ -322,7 +328,7 @@ export default function SimulateScreen() {
             </div>
 
             {/* details */}
-            <div className="min-w-0 lg:col-span-2 lg:col-start-1 lg:row-start-2">
+            <div className="min-w-0 lg:col-span-2 2xl:col-span-3 lg:col-start-1 lg:row-start-2">
               <div className="flex gap-1 mb-2 border-b border-slate-800">
                 {TABS.map(([k, l]) => (
                   <button key={k} onClick={() => setTab(k)}
@@ -343,7 +349,7 @@ export default function SimulateScreen() {
                   )}
                   {res.structure ? <StructureCard st={res.structure} /> : <p className="text-sm text-slate-500">This older signal has no structure snapshot.</p>}
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    {res.mode === "market" ? "The order is a market order at the open of the first candle after the signal, the same as the bot." : "The order is a limit at the close of the rejection candle and fills when the MT5 price returns to it; it is cancelled if price runs away without touching it."} The stop never moves.
+                    {res.entry_model === "confirmed" ? "The new entry is the price where the confirming M5 candle closed. Nothing exists until a candle touches that price (up to 60 minutes): no trade and no stop. If nothing touches it, or price runs a full R away first, there is no fill (0R)." : "The order is a limit and fills when the MT5 price returns to it; it is cancelled if price runs away without touching it."} The stop never moves.
                     Buys pay the ask, so the spread is included. If stop and target are touched in the same candle, the stop counts first.
                     Shortcuts: space plays or pauses, the arrow keys step one candle.
                   </p>

@@ -72,6 +72,14 @@ def _add_watch_conf_sl(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE watch ADD COLUMN conf_sl REAL")
 
 
+def _add_mapped_early(conn: sqlite3.Connection):
+    """The EARLY READ (early.py), tracked only: the hints it marked for each mapped setup and how they played out."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(mapped)")}
+    for name, typ in (("early_json", "TEXT"), ("early_n", "INTEGER"), ("early_r", "REAL"), ("early_final", "INTEGER DEFAULT 0")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE mapped ADD COLUMN {name} {typ}")
+
+
 def _broker_clock_auto(conn: sqlite3.Connection):
     """The broker clock is now automatic (UTC+2 in winter, UTC+3 in summer). A saved fixed '2' would keep it wrong in summer."""
     conn.execute("DELETE FROM settings WHERE key='broker_offset_h' AND value IN ('2', '2.0')")
@@ -85,7 +93,8 @@ MIGRATIONS = [
     _add_mapped_leg,  # 5
     _broker_clock_auto,  # 6
     _add_watch_conf_sl,  # 7
-    # 8: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN something REAL"]
+    _add_mapped_early,  # 8
+    # 9: next change goes here, for example ["ALTER TABLE bot_orders ADD COLUMN something REAL"]
 ]
 
 

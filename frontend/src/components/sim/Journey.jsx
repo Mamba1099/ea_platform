@@ -1,4 +1,5 @@
 import { Check } from "lucide-react";
+import EarlyRead from "../EarlyRead";
 
 const KIND = { choch: "structure shift", rejection: "rejection candle", displacement: "displacement candle", engulf: "engulfing candle" };
 const num = (v) => (v == null ? "-" : Number(v).toFixed(2));
@@ -22,9 +23,10 @@ export default function Journey({ res, upto, onJump }) {
         ? `${seen.length} of ${p.minutes / 5} candles checked. ${lastSeen.retested ? "Price is back at the entry zone" : "Price has not retested the zone yet"}; a close ${sell ? "below" : "above"} ${num(lastSeen.level)} would confirm (${Math.max(lastSeen.gap, 0).toFixed(2)} ATR away).`
         : `Up to ${p.minutes} minutes for a close ${sell ? "below" : "above"} the last small swing, after a retest of the entry zone.` },
   ];
+  rows[1].text += " There is no stop while it waits.";
   if (p.confirm) {
     rows.push({ key: "confirm", idx: p.confirm.idx, title: "Confirmed", tone: "bg-sky-400",
-      text: `${KIND[p.confirm.kind] ?? p.confirm.kind} closed at ${num(p.confirm.price)}, ${p.confirm.minutes} min after the signal.${p.confirm.grade ? ` Grade ${p.confirm.grade}: ${p.confirm.room}R of room to the previous extreme (${p.confirm.grade === "A" ? "full size" : "about half size"}).` : ""}` });
+      text: `${KIND[p.confirm.kind] ?? p.confirm.kind} closed at ${num(p.confirm.price)}, ${p.confirm.minutes} min after the signal.${p.confirm.grade ? ` Grade ${p.confirm.grade}: ${p.confirm.room}R of room to the previous extreme (${p.confirm.grade === "A" ? "full size" : "about half size"}).` : ""} This price is the new entry LEVEL: there is no trade and no stop until a candle touches it.` });
   } else if (p.end) {
     rows.push({ key: "end", idx: p.end.idx, title: p.end.status === "cancelled" ? "Cancelled" : "Expired", tone: p.end.status === "cancelled" ? "bg-rose-400" : "bg-slate-400",
       text: `${(p.end.why ?? "").replace(/^./, (c) => c.toUpperCase())} No trade.` });
@@ -33,12 +35,20 @@ export default function Journey({ res, upto, onJump }) {
     const leg = p.mapped.leg;
     const past = (t) => leg != null && t.price != null && (sell ? t.price < leg : t.price > leg) ? " (past the previous extreme)" : "";
     const lad = p.tps.map((t) => (t.runner ? "runner" : `${t.r}R ${num(t.price)}${past(t)}`)).join(" · ");
-    rows.push({ key: "entry", idx: p.entry.idx, title: "New entry", tone: "bg-blue-400",
-      text: `Market ${sell ? "sell" : "buy"} at ${num(p.entry.price)} on the next candle. Stop ${num(p.entry.sl)} (just beyond the pullback extreme). Targets: ${lad}.` });
+    rows.push({ key: "entry", idx: p.entry.idx, title: p.entry.pending ? "Entry level" : "Touched: trade starts", tone: "bg-blue-400",
+      hint: "Starts when a candle touches the entry level. The stop is set from that entry and is not shown before it.",
+      text: p.entry.pending
+        ? `Waiting for a candle to touch ${num(p.entry.price)}. There is no trade and no stop until it does.`
+        : `A candle touched ${num(p.entry.level ?? p.entry.price)} and the trade starts there${!sell && p.entry.spread ? ` (a buy also pays the spread, ${num(p.entry.spread)})` : ""}. The stop starts here, not before: ${num(p.entry.sl)}, just beyond the pullback extreme. Targets: ${lad}.` });
     if (closed) {
       rows.push({ key: "result", idx: res.exit_idx, title: "Result", tone: win ? "bg-emerald-400" : res.outcome === "Break-even" ? "bg-slate-400" : "bg-rose-400",
         text: `${res.outcome} ${res.total_r != null ? `${res.total_r > 0 ? "+" : ""}${Number(res.total_r).toFixed(1)}R` : ""} for all orders together.` });
     }
+  }
+
+  if (!p.entry && p.order) {
+    rows.push({ key: "untouched", idx: res.exit_idx ?? p.last_idx ?? p.signal_idx, title: "Not touched", tone: "bg-slate-400",
+      text: `No candle touched ${num(p.order.price)} within ${p.order.minutes} minutes, or price ran a full R away first. No fill, no stop, no trade: 0R.` });
   }
 
   return (
@@ -59,7 +69,7 @@ export default function Journey({ res, upto, onJump }) {
                 </div>
                 <div className="min-w-0 pb-3.5">
                   <p className={`text-xs font-semibold uppercase tracking-wide ${done ? "text-slate-100" : "text-slate-500"} group-hover:text-white`}>{r.title}</p>
-                  <p className={`text-xs leading-relaxed ${done ? "text-slate-300" : "text-slate-600"}`}>{r.text}</p>
+                  <p className={`text-xs leading-relaxed ${done ? "text-slate-300" : "text-slate-600"}`}>{done ? r.text : (r.hint ?? r.text)}</p>
                 </div>
               </button>
             </li>
@@ -67,6 +77,7 @@ export default function Journey({ res, upto, onJump }) {
         })}
       </ol>
       <p className="text-[11px] text-slate-500">Tap a step to jump the replay to it.</p>
+      <EarlyRead early={res.early} side={p.side} />
     </div>
   );
 }

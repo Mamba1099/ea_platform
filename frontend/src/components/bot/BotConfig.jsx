@@ -64,7 +64,7 @@ export default function BotConfig() {
 
       <p className="text-xs text-slate-500 leading-relaxed bg-slate-900 rounded-lg p-3 border border-slate-700">
         <span className="font-semibold text-slate-300">What the bot trades.</span> A setup is not an entry. When its M5 structure shift confirms, the bot sends
-        three market orders on the next candle with the new stop (just beyond the pullback extreme): 1R, the previous extreme, and a runner. This is fixed by the strategy (Settings shows the rules).
+        three orders with the new stop (just beyond the pullback extreme; the EA skips them if price has already run away from the entry level): 1R, the previous extreme, and a runner. This is fixed by the strategy (Settings shows the rules).
         At most {c.max_trades} orders are active at any time.
       </p>
 

@@ -45,7 +45,7 @@ export default function LivePlans({ plans, onShow }) {
             {p.status === "watching" && (
               <p className="text-xs text-slate-300 mt-2 leading-relaxed">
                 Not an entry yet. Waiting for a candle to close <b>{sell ? "below" : "above"} {last ? num(last.level) : "the last small swing"}</b>
-                {last ? ` (${Math.max(last.gap, 0).toFixed(2)} ATR away${last.retested ? "" : ", and price has not retested the zone yet"})` : ""}. If price reaches {num(p.mapped.sl)} first, it is cancelled.
+                {last ? ` (${Math.max(last.gap, 0).toFixed(2)} ATR away${last.retested ? "" : ", and price has not retested the zone yet"})` : ""}. There is no stop while it waits: if nothing confirms within {p.minutes} minutes it expires, and when it confirms the stop is set from the new entry.
               </p>
             )}
 
@@ -53,7 +53,7 @@ export default function LivePlans({ plans, onShow }) {
               <div className="mt-2 space-y-2">
                 <p className="text-xs text-slate-300">
                   {KIND[p.confirm.kind] ?? p.confirm.kind}, {p.confirm.minutes} min after the signal{sinceConf != null ? `, confirmed ${sinceConf} min ago` : ""}.{" "}
-                  {p.result ? `Closed: ${p.result.outcome} ${p.result.r > 0 ? "+" : ""}${Number(p.result.r).toFixed(1)}R.` : p.entry.pending ? "Enter at market on the next candle." : "Entered on the next candle."}
+                  {p.result ? `Closed: ${p.result.outcome} ${p.result.r > 0 ? "+" : ""}${Number(p.result.r).toFixed(1)}R.` : p.entry.pending ? "Entry level: no trade and no stop until a candle touches it." : "Touched: the trade and its stop started there."}
                 </p>
                 {p.confirm.grade && GRADE[p.confirm.grade] && (
                   <p className="text-xs flex flex-wrap items-center gap-2">
@@ -70,8 +70,8 @@ export default function LivePlans({ plans, onShow }) {
                   </p>
                 )}
                 <div className="grid grid-cols-3 gap-1.5">
-                  <Cell label={`${sell ? "Sell" : "Buy"} ${p.entry.pending ? "~market" : "at"}`} value={num(p.entry.price)} />
-                  <Cell label="Stop" value={num(p.entry.sl)} tone="text-rose-400" />
+                  <Cell label={`${sell ? "Sell" : "Buy"} ${p.entry.pending ? "level" : "at"}`} value={num(p.entry.price)} />
+                  <Cell label="Stop" value={p.entry.pending ? "when touched" : num(p.entry.sl)} tone={p.entry.pending ? "text-slate-400" : "text-rose-400"} />
                   {p.tps.map((t, i) => {
                     const leg = p.mapped.leg;
                     const past = !t.runner && leg != null && t.price != null && (sell ? t.price < leg : t.price > leg);

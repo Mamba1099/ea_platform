@@ -30,7 +30,7 @@ export default function Candidates({ list, onShow }) {
           const o = outcome(c);
           const rm = c.remap; // after the M5 confirmation the candidate is remapped: the real entry and the last fixed target
           const far = rm ? [...(rm.legs ?? [])].filter((l) => !l.runner && l.price != null).pop() : null;
-          const en = rm ? rm.fill_price : c.entry, sl = rm ? rm.sl : c.sl, tp = rm ? (far?.price ?? c.tp) : c.tp;
+          const en = rm ? (rm.entry_level ?? rm.fill_price) : c.entry, sl = rm ? rm.sl : c.sl, tp = rm ? (far?.price ?? c.tp) : c.tp;
           return (
             <div key={`${c.t}${c.side}`} className="rounded-lg border border-slate-700 bg-slate-800 p-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">

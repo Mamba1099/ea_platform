@@ -1,3 +1,4 @@
+import { EarlyStrip } from "./EarlyRead";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Loader2, Play } from "lucide-react";
 import { backfillMapped, downloadMapped, getMappedRecords, saveSignal } from "../api";
@@ -96,6 +97,8 @@ export default function MappedRecords({ off = 0, onOpen }) {
             <Box label="Total" value={r2(a.sum_r)} tone={a.sum_r > 0 ? "text-emerald-400" : a.sum_r < 0 ? "text-rose-400" : "text-slate-100"} sub="passed the bias" />
           </div>
 
+          <EarlyStrip summary={data.early} />
+
           {d?.notes?.length > 0 && (
             <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5 space-y-1">
               <p className="text-[11px] font-semibold text-slate-300">Where the results come from</p>
@@ -125,6 +128,7 @@ export default function MappedRecords({ off = 0, onOpen }) {
                       {r.time_b != null ? dayTime(r.time_b, 0) : dayTime(r.time, off)}
                       {r.blocked ? <span className="text-amber-400"> · filtered out</span> : ""}
                       {r.mfe_r != null ? ` · ran ${r.mfe_r}R, drew ${r.mae_r}R against` : ""}
+                      {r.early_n ? <span className="text-violet-300">{` · early read: ${r.early_n} hint${r.early_n > 1 ? "s" : ""}, ${r2(r.early_r)}`}</span> : ""}
                       {r.source !== "live" ? ` · ${r.source}` : ""}
                     </p>
                   </div>

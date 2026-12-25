@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 import clock as clockmod
 import config
+import early as earlymod
 import migrations
 import notify
 import sizing
@@ -34,7 +35,7 @@ from structure import (
 import context as mkt
 
 # Bump this whenever a strategy rule changes (strategy.py, structure.py, watch.py), so every saved signal says which rules produced it.
-STRATEGY_VERSION = "2026.12.23-m15-h4-wait3h"  # ONE strategy: M15 external-validated LH/HL (2 ATR swings) + H4 external bias + M5 structure-shift confirmation (up to 3 h) + market entry; no stop until the entry, then a stop beyond the pullback extreme
+STRATEGY_VERSION = "2026.12.24-m15-h4-touch"  # ONE strategy: M15 external-validated LH/HL (2 ATR swings) + H4 external bias + M5 structure-shift confirmation (up to 3 h) + the new entry is a LEVEL that a candle must touch (60 min) before there is any trade or stop; then a stop beyond the pullback extreme
 
 # The API explorer (/docs) is off unless ENABLE_DOCS=1 in .env
 _docs = config.flag("ENABLE_DOCS")
@@ -766,7 +767,67 @@ def backfill_tags() -> int:
 _REAL_CACHE: dict = {}
 
 
+def _early_one(e: dict, m5: list, m5_times: list, tf: int, cfg: dict, point: float, atr15: float, now_b: int | None = None) -> tuple[dict, bool, int]:
+    """The EARLY READ of one mapped entry (early.py), tracked only: compact hints with how each played out. Returns
+    (payload, final, known): `final` when the window is over and every hint has ended; `known` = the candle time after which this
+    read can no longer change (a view that ends earlier must not see it)."""
+    t_close = e["t"] + tf * 60
+    ea = strategy.early_trades(
+        m5, m5_times, e["side"], e["entry"], e["sl"], e["leg_extreme"], atr15, t_close, now_b or m5_times[-1] + 300, point,
+        int(float(cfg["sim_fill_bars"])), float(cfg["sim_rr"]), manage_args(cfg),
+    )  # fmt: skip
+    hints, known, all_closed = [], t_close, True
+    for h in ea["hints"]:
+        r = h["res"]
+        closed = r.get("status") == "closed"
+        all_closed = all_closed and r.get("status") in ("closed", "no_fill")
+        known = max(known, r.get("exit_time") or h["time"])
+        d = {
+            "time": h["time"], "kind": h["kind"], "price": h["price"], "top": h["top"], "sl": h["sl"],
+            "risk": round(h["risk"], 2), "ladder": h["ladder"], "status": r.get("status"),
+        }  # fmt: skip
+        if r.get("entry") is not None:
+            d.update(fill_time=r.get("fill_time"), fill_price=r["entry"], entry_level=r.get("fill_bid"), sl=r.get("sl", h["sl"]))
+        if closed:
+            d.update(r=r["r"], exit_time=r.get("exit_time"), exit_price=r.get("exit_price"))
+        hints.append(d)
+    W = int(earlymod.EARLY_RULES["window"])
+    k = bisect_left(m5_times, t_close)
+    if len(m5) > k + W - 1:
+        known = max(known, m5[k + W - 1]["time"])  # the window ends here
+    elif m5:
+        known = max(known, m5[-1]["time"])
+    done = [h["r"] for h in hints if h.get("r") is not None]
+    final = all_closed and (ea["end"] in ("none", "wrong_way") or len(hints) >= int(earlymod.EARLY_RULES["max_hints"]))
+    payload = {
+        "version": earlymod.EARLY_VERSION, "hints": hints, "wrong": ea["wrong"], "end": ea["end"],
+        "n": len(done), "net_r": round(sum(done), 2) if done else None, "final": final,
+    }  # fmt: skip
+    return payload, final, known
+
+
 def _real_one(
+    e: dict, m5: list, m5_times: list, bar_t: list, tf: int, cfg: dict, point: float, atr15: float
+) -> tuple[dict, bool]:
+    """THE strategy's score of one mapped entry (_real_strategy) plus its tracked-only EARLY READ (`early`). The early read never
+    changes the strategy's result; it only holds the result back from the cache until its own hints have ended."""
+    got, final = _real_strategy(e, m5, m5_times, bar_t, tf, cfg, point, atr15)
+    if got.get("result") == "unknown":
+        return got, final
+    try:
+        early, e_final, known = _early_one(e, m5, m5_times, tf, cfg, point, atr15)
+    except Exception as ex:  # a problem in a tracked-only extra must never stop the strategy's own scoring
+        blog(f"Early read error: {type(ex).__name__}: {ex}", "error")
+        return got, final
+    got["early"] = early
+    if final and not e_final:
+        return got, False
+    if final:
+        got["_known"] = max(got.get("_known") or 0, known)
+    return got, final
+
+
+def _real_strategy(
     e: dict, m5: list, m5_times: list, bar_t: list, tf: int, cfg: dict, point: float, atr15: float
 ) -> tuple[dict, bool]:
     """Score one mapped entry with THE strategy (strategy.py): a setup is not an entry until the watch confirms it. Returns
@@ -800,7 +861,8 @@ def _real_one(
         kc = c["kc"]
         got["remap"] = {
             "time": ev["time"], "kind": ev["kind"], "price": ev["price"], "grade": ev.get("grade"), "room": ev.get("room"),
-            "fill_time": res.get("fill_time"), "fill_price": res["entry"], "sl": res["sl"], "mapped_sl": e["sl"],
+            "fill_time": res.get("fill_time"), "fill_price": res["entry"], "entry_level": res.get("fill_bid"), "spread": res.get("spread_paid"),
+            "sl": res["sl"], "mapped_sl": e["sl"],
             "risk": round(abs(res["entry"] - res["sl"]), 2),
             "legs": [
                 {
@@ -813,8 +875,9 @@ def _real_one(
         }  # fmt: skip
     if res is None or res["status"] not in ("closed", "no_fill"):
         return {"result": "open", "r": None, "exit_i": None, **got}, False
-    if res["status"] == "no_fill":
-        return {"result": "nofill", "r": 0.0, "exit_i": None, **got, "_known": res["exit_time"]}, True
+    if res["status"] == "no_fill":  # confirmed, but no candle touched the new entry level in time: no trade, no stop
+        why = "Confirmed, but no candle touched the entry level within 60 minutes (or price ran a full R away first): no fill, no stop, 0R."
+        return {"result": "nofill", "r": 0.0, "exit_i": None, **got, "not_touched": True, "watch_why": why, "_known": res["exit_time"]}, True
     r = res["r"]
     # how far the trade ran for it and against it before it ended, in R (M5 candles, so approximate)
     risk, long = abs(res["entry"] - res["sl"]) or 1e-9, e["dir"] == "Reversal Up"
@@ -854,6 +917,7 @@ def apply_real_results(
         cfg["manage_trail_start_r"],
         cfg["manage_trail_r"],
         watchmod.WATCH_VERSION,
+        earlymod.EARLY_VERSION,
         tuple(watchmod.WATCH_RULES["forms"]),
         watchmod.WATCH_RULES["window"],
     )
@@ -905,7 +969,7 @@ def record_mapped(conn, v: dict, profile: str = "", source: str = "live") -> int
         trig = e.get("trigger") or "ext"
         key = (sym, profile, tf, e["t"], e["dir"], trig)
         row = conn.execute(
-            "SELECT id, final, version FROM mapped WHERE symbol=? AND profile=? AND tf=? AND entry_t=? AND dir=? AND trigger=?",
+            "SELECT id, final, version, early_final FROM mapped WHERE symbol=? AND profile=? AND tf=? AND entry_t=? AND dir=? AND trigger=?",
             key,
         ).fetchone()
         res = e.get("result")
@@ -928,6 +992,7 @@ def record_mapped(conn, v: dict, profile: str = "", source: str = "live") -> int
                 ),
             )  # fmt: skip
             added += 1
+            row = (cur.lastrowid, final, STRATEGY_VERSION, 0)
             if (
                 fresh
                 and source == "live"
@@ -960,6 +1025,13 @@ def record_mapped(conn, v: dict, profile: str = "", source: str = "live") -> int
                     row[0],
                 ),
             )
+        # the tracked-only early read: kept up to date until its own hints have ended, then never changed
+        ea = e.get("early")
+        if ea is not None and row is not None and not row[3]:
+            conn.execute(
+                "UPDATE mapped SET early_json=?, early_n=?, early_r=?, early_final=? WHERE id=?",
+                (json.dumps(ea), ea.get("n"), ea.get("net_r"), 1 if ea.get("final") else 0, row[0]),
+            )
     conn.commit()
     for mid, e in new_main:
         try:
@@ -987,6 +1059,28 @@ def _block(es: list) -> dict:
         "ci": round(1.96 * sd / n**0.5, 3) if sd is not None else None,
         "sum_r": round(sum(rs), 2),
     }
+
+
+def early_summary(entries: list) -> dict:
+    """The tracked-only EARLY READ over mapped entries that passed the filters: every hint it marked and how it played out (R per
+    order, like the strategy's own numbers), next to the strategy's own confirmed trades on the same entries. A comparison, never a
+    result the bot trades on."""
+    passing = [e for e in entries if not e.get("blocked") and e.get("early")]
+    hs = [h for e in passing for h in e["early"].get("hints", []) if h.get("r") is not None]
+    rs = [h["r"] for h in hs]
+    conf = [e["r"] for e in passing if e.get("result") in ("win", "loss", "be") and e.get("r") is not None]
+    avg = lambda xs: round(sum(xs) / len(xs), 3) if xs else None  # noqa: E731
+    by_kind = {}
+    for k in ("displacement", "rejection", "engulf"):
+        g = [h["r"] for h in hs if h["kind"] == k]
+        by_kind[k] = {"n": len(g), "avg_r": avg(g), "total_r": round(sum(g), 2) if g else None}
+    return {
+        "version": earlymod.EARLY_VERSION, "setups": len(passing), "with_hint": sum(1 for e in passing if e["early"].get("hints")),
+        "hints": len(rs), "wins": sum(1 for r in rs if r > 0.05), "avg_r": avg(rs), "total_r": round(sum(rs), 2) if rs else None,
+        "went_other_way": sum(1 for e in passing if e["early"].get("wrong")),
+        "by_kind": by_kind,
+        "strategy": {"trades": len(conf), "avg_r": avg(conf), "total_r": round(sum(conf), 2) if conf else None},
+    }  # fmt: skip
 
 
 def entry_summary(entries: list) -> dict:
@@ -1195,6 +1289,7 @@ def market_view(
     return {
         "context": ctx_now,
         "summary": entry_summary(entries),
+        "early": early_summary(entries),
         "symbol": symbol,
         "tf": tf,
         "n": n,
@@ -1284,6 +1379,8 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
                         "filtered_why": e.get("blocked_why"),
                         "result": e.get("result"),
                         "r": e.get("r"),
+                        "early_n": (e.get("early") or {}).get("n"),
+                        "early_r": (e.get("early") or {}).get("net_r"),
                     }
                 )
     finally:
@@ -1324,6 +1421,7 @@ def mapped_report(profile: str = "main", days: int = 14, fmt: str = "json"):
         "about": P["about"],
         "days": days,
         "total": entry_summary(allx),
+        "early": early_summary(allx),
         "by_symbol": by_sym,
         "trades": trades[-300:],
     }
@@ -1360,6 +1458,10 @@ def _mapped_rows(conn, profile, symbol, tf, bias, days, limit=None) -> list[dict
         except ValueError:
             d["context"] = {}
         d["ladder"] = json.loads(d["ladder"] or "null") or []
+        try:
+            d["early"] = json.loads(d.pop("early_json") or "null")
+        except ValueError:
+            d["early"] = None
         d["side"] = "buy" if d["dir"] == "Reversal Up" else "sell"
         d["blocked"] = bool(d["blocked"])
         d["final"] = bool(d["final"])
@@ -1450,6 +1552,7 @@ def mapped_records(
         for r in rows
     ]
     return {
+        "early": early_summary(rows),
         "lines": lines,
         "recording_since": first[0],
         "total_recorded": first[1],
@@ -1483,7 +1586,7 @@ def mapped_export(
     w = csv.writer(out)
     w.writerow(["entry_time_utc", "symbol", "line", "tf", "trigger", "side", "mapped_entry", "mapped_stop_reference", "ladder_r", "htf_bias_ok", "filtered_why",
                 "session", "zone", "room_r", "regime", "result", "r", "mfe_r", "mae_r", "fill_price", "exit_time_utc", "exit_price",
-                "engine_result", "engine_r", "source", "version", "settled"])  # fmt: skip
+                "engine_result", "engine_r", "source", "version", "settled", "early_hints", "early_net_r"])  # fmt: skip
     ts = lambda t: (
         "" if not t else time.strftime("%Y-%m-%d %H:%M", time.gmtime(t))
     )  # noqa: E731
@@ -1496,7 +1599,8 @@ def mapped_export(
                     r["result"], "" if r["r"] is None else r["r"], "" if r["mfe_r"] is None else r["mfe_r"],
                     "" if r["mae_r"] is None else r["mae_r"], r["fill_price"] or "", ts(r["exit_time"] and clockmod.to_utc(bs, r["exit_time"])),
                     r["exit_price"] or "", r["engine_result"] or "", "" if r["engine_r"] is None else r["engine_r"], r["source"],
-                    r["version"], r["final"]])  # fmt: skip
+                    r["version"], r["final"], "" if r.get("early_n") is None else r["early_n"],
+                    "" if r.get("early_r") is None else r["early_r"]])  # fmt: skip
     return Response(out.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": 'attachment; filename="goldsync_mapped_records.csv"'})  # fmt: skip
 
@@ -1843,53 +1947,12 @@ def _simulate_analysis(conn, a) -> dict:
     # Nothing is simulated at the mapped entry. Only an old signal that did not keep what the watch needs falls back to the classic run.
     entry_model = "confirmed"
     res = _confirmed_result(conn, cfg, sym, analysis)
-    if res is None:
-        entry_model = "immediate"
-        level = analysis["level"]
-        t0 = clockmod.to_broker(cfg["broker_offset_h"], a["created_at"])  # UTC -> broker clock
-        cols = "time, open, high, low, close, spread"
-        q = f"SELECT {cols} FROM bars WHERE symbol=? AND timeframe='5' AND time"
-        before = [
-            dict(r)
-            for r in conn.execute(q + " < ? ORDER BY time DESC LIMIT 900", (sym, t0))
-        ][::-1]
-        after = [
-            dict(r)
-            for r in conn.execute(
-                q + " >= ? AND time <= ? ORDER BY time LIMIT 2000",
-                (
-                    sym,
-                    t0,
-                    int(time.time()) + boff(cfg) - 300,
-                ),
-            )
-        ]
-        try:
-            res = simulate(
-                before,
-                after,
-                a["signal"],
-                level,
-                float(cfg["sim_atr_mult"]),
-                float(cfg["sim_rr"]),
-                SYMBOLS[sym]["point"],
-                int(float(cfg["sim_fill_bars"])),
-                analysis.get("sl"),
-                cfg["entry_mode"],
-                sim_tps(analysis.get("tps_r")),
-                **manage_args(cfg),
-            )
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-        if after and after[0]["time"] - t0 > 1800:
-            res.setdefault("events", []).insert(
-                0,
-                {
-                    "i": 0,
-                    "t": after[0]["time"],
-                    "msg": f"WARNING: first available bar is {(after[0]['time'] - t0) // 60} min after the signal (data gap)",
-                },
-            )
+    if res is None:  # never a fallback to "entered at the mapped price with the mapped stop": that is not the strategy
+        raise HTTPException(
+            422,
+            "This saved signal was made before the strategy waited for a confirmation and does not hold what the replay needs. "
+            "Open Analysis and press Simulate on the setup again.",
+        )
     res.update(
         analysis_id=a["id"],
         setup=analysis.get("setup"),
@@ -1898,15 +1961,20 @@ def _simulate_analysis(conn, a) -> dict:
         symbol=sym,
         tf=analysis.get("tf"),
         locked=False,
+        filtered=(analysis.get("entry") or {}).get("blocked_why") if (analysis.get("entry") or {}).get("blocked") else None,
         entry_model=entry_model,
         params={
             "atr_mult": cfg["sim_atr_mult"],
             "rr": cfg["sim_rr"],
-            "mode": "market" if entry_model == "confirmed" else cfg["entry_mode"],
+            "mode": "limit",
             "tps": analysis.get("tps_r") or bot_cfg()["tps"],
             **manage_args(cfg),
         },
     )
+    try:
+        res["early"] = _early_for_analysis(conn, cfg, sym, analysis, int(time.time()) + boff(cfg))
+    except Exception as ex:  # a tracked-only extra must never break the simulation itself
+        blog(f"Early read error (saved signal): {type(ex).__name__}: {ex}", "error")
     if res["status"] not in ("closed", "no_fill"):
         # a trade that is still running: show the candle that is forming right now (display only, the result
         # above is decided on closed candles only, so a candle that has not finished can never close a trade)
@@ -2637,12 +2705,19 @@ def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res:
         for t in watchmod.trace(before, cs["wafter"], e["side"], e["entry"], cs["atr15"], n)
     ]  # fmt: skip
     sell = e["side"] == "sell"
+    # While the setup waits there is NO stop. The mapped stop is only a reference level: when price passes it, that is shown and ignored.
+    stop_passed = None
+    last_i = int(ev["i"]) if ev["status"] == "confirmed" else max(n - 1, 0)
+    for b in cs["wafter"][: last_i + 1]:
+        if (sell and b["high"] >= e["sl"]) or ((not sell) and b["low"] <= e["sl"]):
+            stop_passed = {"t": b["time"], "idx": idx_of.get(b["time"]), "price": round(e["sl"], 2)}
+            break
     plan: dict = {
         "live": bars is None, "status": ev["status"], "side": e["side"], "minutes": W * 5,
         "mapped_t": signal_t - 300, "signal_t": signal_t, "window_end_t": signal_t + W * 300,
         "signal_idx": idx_of.get(signal_t - 300), "first_idx": idx_of.get(signal_t),
         "last_idx": (idx_of[signal_t] + W - 1) if signal_t in idx_of else None,
-        "mapped": {"entry": e["entry"], "leg": e.get("leg_extreme")},  # a mapped point has no stop: the stop comes with the new entry
+        "mapped": {"entry": e["entry"], "leg": e.get("leg_extreme"), "stop_passed": stop_passed},  # a mapped point has no stop: the stop comes with the new entry
         "steps": steps, "confirm": None, "end": None, "entry": None, "tps": [], "result": None,
     }  # fmt: skip
     if ev["status"] == "confirmed":
@@ -2657,12 +2732,19 @@ def _build_plan(conn, sym: str, e: dict, cs: dict, bars: list[dict] | None, res:
             "status": ev["status"], "why": ev.get("why"),
             "t": last["t"] if last else signal_t, "idx": last["idx"] if last else idx_of.get(signal_t - 300),
         }  # fmt: skip
-    if res and res.get("fill_idx") is not None:
+    if res and res.get("status") == "no_fill" and ev["status"] == "confirmed":  # confirmed, but no candle touched the entry level
+        plan["order"] = {"t": ev["time"] + 300, "price": ev["price"], "status": "not_touched", "minutes": strategy.ENTRY_WAIT_BARS * 5}
+        plan["result"] = {"outcome": "No Fill", "r": 0.0}
+    elif res and res.get("fill_idx") is not None:
         mapped_risk = abs(e["entry"] - e["sl"]) or 1.0
         fill_t = next((b["time"] for b in (res.get("bars") or []) if b["idx"] == res["fill_idx"]), ev.get("time", 0) + 300)
+        fb = next((b for b in (res.get("bars") or []) if b["idx"] == res["fill_idx"]), None)
         plan["entry"] = {
             "t": fill_t, "idx": res["fill_idx"], "price": res["entry"], "sl": res.get("sl", e["sl"]),
             "risk": res.get("risk"), "risk_ratio": round((res.get("risk") or 0) / mapped_risk, 2), "pending": False,
+            "level": res.get("fill_bid"),  # the price a candle touched, as the chart shows it (bid); a buy pays `spread` on top
+            "bid_open": fb["open"] if fb else None,
+            "spread": res.get("spread_paid"),
         }  # fmt: skip
         plan["size"] = size_for(sym, res["entry"], res.get("sl", e["sl"]), len(res.get("legs") or ev.get("ladder") or []) or 3, ev.get("grade"))
         plan["tps"] = [
@@ -2727,6 +2809,20 @@ def _plan_for_saved(conn, analysis: dict, out: dict) -> dict | None:
         return None
 
 
+def _early_for_analysis(conn, cfg: dict, sym: str, analysis: dict, now_b: int) -> dict | None:
+    """The tracked-only early read of a saved signal (same function the records and the chart use), or None when the signal
+    did not keep what it needs."""
+    e = analysis.get("entry") or {}
+    tf = int(analysis.get("tf") or 0)
+    if not (e.get("t") and tf and e.get("side") and e.get("entry") is not None and e.get("sl") is not None and e.get("leg_extreme") is not None):
+        return None
+    signal_t = e["t"] + tf * 60
+    m5 = _m5_rows(conn, sym, signal_t, desc_limit=940) + _m5_rows(conn, sym, signal_t, signal_t + 2100 * 300)
+    atr15 = _atr_at(conn, sym, tf, e["t"]) or abs(e["entry"] - e["sl"]) / 0.75
+    payload, _, _ = _early_one(e, m5, [b["time"] for b in m5], tf, cfg, SYMBOLS[sym]["point"], atr15, now_b)
+    return payload
+
+
 def _confirmed_result(
     conn, cfg: dict, sym: str, analysis: dict
 ) -> dict | None:
@@ -2775,7 +2871,7 @@ def _confirmed_result(
         "direction": direction,
         "level": e["entry"],
         "order_level": e["entry"],
-        "mode": "market",
+        "mode": "limit",  # the new entry is a level a candle must touch: no trade and no stop before that
     }
     if ev["status"] == "watching":
         return {**base, "status": "waiting", "bars": [], "events": [],
@@ -2797,18 +2893,16 @@ def _confirmed_result(
                 "exit_idx": n - 1, "exit_time": last["time"] if last else signal_t, "bars_held": 0,
                 "plan": _build_plan(conn, sym, e, cs, bars, None)}  # fmt: skip
     res = cs["res"]
-    if res is None:
-        return None
-    if res["status"] == "waiting" or not res.get("bars"):
+    if res is None or res["status"] == "waiting" or not res.get("bars"):
         return {**base, "status": "waiting", "bars": [], "events": [],
-                "reason": f"{_KIND_NAME.get(ev['kind'], ev['kind']).capitalize()} confirmed the {e['side']} at {ev['price']:.2f}; entering on the next candle"}  # fmt: skip
+                "reason": f"{_KIND_NAME.get(ev['kind'], ev['kind']).capitalize()} confirmed the {e['side']}; waiting for a candle to touch the entry level {ev['price']:.2f} (no stop until it does)"}  # fmt: skip
     ctx_n = sum(1 for b in res["bars"] if b["idx"] < 0)
     sig_idx = next(
         (b["idx"] for b in res["bars"] if b["time"] == signal_t - 300), -ctx_n
     )
     pre = [
         {"i": sig_idx, "t": signal_t - 300, "msg": mapped_msg},
-        {"i": -1, "t": ev["time"], "msg": f"CONFIRMED: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f}, {watch['wait_min']} min after the signal. The entry is taken on the next candle."},
+        {"i": -1, "t": ev["time"], "msg": f"CONFIRMED: {_KIND_NAME.get(ev['kind'], ev['kind'])} at {ev['price']:.2f}, {watch['wait_min']} min after the signal. This is the new entry LEVEL: there is no trade and no stop until a candle touches it (up to 60 min), and the stop is set from there."},
     ]  # fmt: skip
     res["events"] = pre + res.get("events", [])
     return {**res, "watch": watch, "plan": _build_plan(conn, sym, e, cs, res["bars"], res)}
@@ -2962,17 +3056,20 @@ def watch_tick() -> None:
             conf_sl = w["conf_sl"] if w["conf_sl"] is not None else w["sl"]  # the stop it was confirmed with (older rows: the mapped one)
             res = simulate(
                 prev, rest, "Reversal Down" if w["side"] == "sell" else "Reversal Up", w["conf_price"], 1.0,
-                float(cfgp["sim_rr"]), SYMBOLS[w["symbol"]]["point"], int(float(cfgp["sim_fill_bars"])), conf_sl,
-                "market", tps, **manage_args(cfgp),
-            )  # fmt: skip
+                float(cfgp["sim_rr"]), SYMBOLS[w["symbol"]]["point"], strategy.ENTRY_WAIT_BARS, conf_sl,
+                "limit", tps, **manage_args(cfgp),
+            )  # fmt: skip  (the new entry is a level: no trade and no stop until a candle touches it)
             if res["status"] not in ("closed", "no_fill"):
                 continue
             r = 0.0 if res["status"] == "no_fill" else float(res["r"])
+            outcome = "nofill" if res["status"] == "no_fill" else "win" if r > 0.05 else "loss" if r < -0.05 else "be"
             conn.execute(
                 "UPDATE watch SET result=?, r=?, final=1, fill_price=?, exit_time=?, updated_at=? WHERE mapped_id=?",
-                ("win" if r > 0.05 else "loss" if r < -0.05 else "be", r, res.get("entry"), res.get("exit_time"), int(time.time()), w["mapped_id"]),
+                (outcome, r, res.get("entry"), res.get("exit_time"), int(time.time()), w["mapped_id"]),
             )  # fmt: skip
             conn.commit()
+            if res["status"] == "no_fill":
+                blog(f"Setup #{w['mapped_id']} confirmed, but no candle touched the entry level in 60 minutes: no fill, no stop", "info")
             if res["status"] == "closed":  # the last message of the setup (a no-fill is not a trade)
                 tg_alert(
                     conn, w["mapped_id"], "result",
@@ -2993,7 +3090,7 @@ def watch_compare(conn) -> dict:
     prev_factory, conn.row_factory = conn.row_factory, sqlite3.Row  # callers differ: read rows by name either way
     try:
         rows = conn.execute(
-            """SELECT w.status, w.conf_kind, w.r AS wr,
+            """SELECT w.status, w.conf_kind, w.r AS wr, w.result AS wres,
                       w.conf_price, COALESCE(w.conf_sl, w.sl) AS sl, w.leg, m.context_json
                FROM watch w JOIN mapped m ON m.id = w.mapped_id WHERE w.final=1 AND m.final=1"""
         ).fetchall()
@@ -3008,7 +3105,7 @@ def watch_compare(conn) -> dict:
         return {"n": n, "avg_r": round(m, 3), "ci": round(ci, 3) if ci is not None else None,
                 "sum_r": round(sum(rs), 2), "win": round(sum(1 for x in rs if x > 0.05) / n, 3)}  # fmt: skip
 
-    paired = list(rows)
+    paired = [r for r in rows if r["wres"] != "nofill"]  # a confirmed level that no candle touched is not a trade
     conf = [float(r["wr"]) for r in paired if r["status"] == "confirmed"]
     can = [r for r in paired if r["status"] == "cancelled"]
     exp = [r for r in paired if r["status"] == "expired"]
@@ -3143,7 +3240,7 @@ def watch_backfill(days: int = 400, limit: int = 3000) -> dict:
                     out["no_data"] += 1
                     continue
                 r = 0.0 if res["status"] == "no_fill" else float(res["r"])
-                result = "win" if r > 0.05 else "loss" if r < -0.05 else "be"
+                result = "nofill" if res["status"] == "no_fill" else "win" if r > 0.05 else "loss" if r < -0.05 else "be"
                 fill, exit_t = res.get("entry"), res.get("exit_time")
             now = int(time.time())
             conn.execute(

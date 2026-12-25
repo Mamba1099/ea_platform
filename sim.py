@@ -356,6 +356,8 @@ def simulate(
         "fill_time": fb["time"],
         "entry_time": fb["time"],
         "entry": round(entry, 2),
+        "fill_bid": round(fill_bid, 2),  # the price level a candle touched, as the chart (bid) shows it; a buy also pays `spread_paid` on top of it
+        "spread_paid": round(sp, 2),
         "sl": round(sl0, 2),
         "tp": round(tp, 2) if tp is not None else None,
         "sl_path": sl_path,
